@@ -26,9 +26,8 @@ ZKsync OS is the STF of a ZK rollup. The same code runs in forward mode (sequenc
 
   This is **not** the usual DoS triggered by a transaction. If dropping or force-reverting the offending tx avoids the failure, the finding is the Medium impact below, however cheap or repeatable the attack is. No finding of this High kind has been confirmed so far. Rate one High only with an argument for why re-sequencing cannot avoid the failure.
 - **Medium, valid executions unprovable:** attacker-controlled content makes proving fail (a panic on the proving path, forward/proving divergence, or proving cycles or memory not bounded by charged resources). The operator recovers by re-sequencing (dropping or force-reverting the tx, or splitting the block), so the impact is a forced reorg, not a halted chain or a verification-key change.
-- **Medium, undocumented deviation from EVM (Osaka) behavior,** excluding divergences documented in `docs/execution_environments/evm.md` and `docs/not-a-bug.md`. A deviation that arises only from operator-controlled inputs (e.g. an operator-supplied coinbase or other `BlockContext` value) is not a finding. A precompile that accepts a forged signature or proof (`ecrecover`, P256, the pairing checks) is rated by what contracts relying on it can lose, up to Critical.
-- **Medium, unbounded simulation work:** call simulation (`eth_call`, gas estimation) or tracing does work that the capped gas does not bound, so one request can exhaust the RPC node.
-- **Low:** a real defect with none of the impacts above, e.g. a wrong result of call simulation or tracing that no committed block depends on.
+- **Medium, undocumented deviation from EVM (Osaka) behavior,** excluding divergences documented in `docs/execution_environments/evm.md` and `docs/not-a-bug.md`. A deviation that arises only from operator-controlled inputs (e.g. an operator-supplied coinbase or other `BlockContext` value) is not a finding.
+- **Low:** a real defect with none of the impacts above, e.g. a wrong result of call simulation or tracing that no committed block depends on, or simulation or tracing work that the capped gas does not bound.
 
 ## Invariants
 
