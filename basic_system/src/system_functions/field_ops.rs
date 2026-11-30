@@ -9,7 +9,7 @@
 //! a querier as the oracle sees it (`zk_ee`'s), as `airbender-crypto`'s [`QuerierMemory`], for the
 //! query processors of `callable_oracles`.
 
-use crypto::hints::{HintError, QuerierMemory};
+use crypto::hints::{HintError, QuerierMemory, QuerierMemoryError};
 use zk_ee::oracle::memory_io::host::QuerierMemory as ZkEeQuerierMemory;
 use zk_ee::system::errors::internal::InternalError;
 
@@ -37,8 +37,10 @@ impl QuerierMemory for ZkOsQuerierMemory<'_> {
         self.0.word_size()
     }
 
-    fn read_u32(&self, address: usize) -> Result<u32, HintError> {
-        self.0.read_u32(address).map_err(hint_error)
+    fn read_u32(&self, address: usize) -> Result<u32, QuerierMemoryError> {
+        self.0
+            .read_u32(address)
+            .map_err(|error| QuerierMemoryError(hint_error(error).0))
     }
 }
 
@@ -203,7 +205,9 @@ mod tests {
         assert_eq!(memory.read_u32(4), Ok(5));
         assert_eq!(
             memory.read_u32(8),
-            Err(hint_error(internal_error!("out of the guest memory")))
+            Err(QuerierMemoryError(
+                hint_error(internal_error!("out of the guest memory")).0
+            ))
         );
         // SAFETY: only the word size is read
         let native = unsafe { zk_ee::oracle::memory_io::host::NativeQuerierMemory::new() };

@@ -378,7 +378,6 @@ fn modexp_as_system_function_inner<
         exponent.as_slice(),
         modulus.as_slice(),
         oracle,
-        allocator,
     );
 
     #[cfg(not(any(all(target_arch = "riscv32", feature = "proving"), test)))]
@@ -386,7 +385,6 @@ fn modexp_as_system_function_inner<
         base.as_slice(),
         exponent.as_slice(),
         modulus.as_slice(),
-        allocator,
         if USE_ADVICE { Some(oracle) } else { None },
     );
 
@@ -395,8 +393,10 @@ fn modexp_as_system_function_inner<
         dst.try_extend(output[(output.len() - mod_len)..].iter().copied())
             .map_err(|_| out_of_return_memory!())?;
     } else {
-        dst.try_extend(core::iter::repeat_n(0, mod_len - output.len()).chain(output))
-            .map_err(|_| out_of_return_memory!())?;
+        dst.try_extend(
+            core::iter::repeat_n(0, mod_len - output.len()).chain(output.iter().copied()),
+        )
+        .map_err(|_| out_of_return_memory!())?;
     }
 
     Ok(())

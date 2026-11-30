@@ -37,7 +37,7 @@ impl<R: Resources, const USE_ADVICE: bool> SystemFunctionExt<R, Bn254PairingChec
         resources: &mut R,
         oracle: &mut O,
         _logger: &mut L,
-        allocator: A,
+        _allocator: A,
     ) -> Result<(), SubsystemError<Bn254PairingCheckErrors>> {
         cycle_marker::wrap_with_resources!("bn254_pairing", resources, {
             let oracle = if USE_ADVICE { Some(oracle) } else { None };
@@ -64,7 +64,7 @@ impl<R: Resources, const USE_ADVICE: bool> SystemFunctionExt<R, Bn254PairingChec
             let success = if src.is_empty() {
                 true
             } else {
-                bn254_pairing_check::<A, O>(num_pairs, src, allocator, oracle)
+                bn254_pairing_check::<O>(num_pairs, src, oracle)
                     .map_err(|_| interface_error!(Bn254PairingCheckInterfaceError::InvalidPoint))?
             };
 

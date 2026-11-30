@@ -25,14 +25,13 @@ impl<R: Resources, const USE_ADVICE: bool> SystemFunctionExt<R, Bls12PrecompileE
         resources: &mut R,
         oracle: &mut O,
         _logger: &mut L,
-        allocator: A,
+        _allocator: A,
     ) -> Result<(), zk_ee::system::errors::subsystem::SubsystemError<Bls12PrecompileErrors>> {
         cycle_marker::wrap_with_resources!("bls12_381_pairing", resources, {
             bls12_381_pairing_as_system_function_inner(
                 input,
                 output,
                 resources,
-                allocator,
                 if USE_ADVICE { Some(oracle) } else { None },
             )
         })
@@ -42,13 +41,11 @@ impl<R: Resources, const USE_ADVICE: bool> SystemFunctionExt<R, Bls12PrecompileE
 fn bls12_381_pairing_as_system_function_inner<
     D: zk_ee::common_traits::TryExtend<u8> + ?Sized,
     R: Resources,
-    A: core::alloc::Allocator + Clone,
     O: MemoryOracle,
 >(
     input: &[u8],
     output: &mut D,
     resources: &mut R,
-    allocator: A,
     oracle: Option<&mut O>,
 ) -> Result<(), zk_ee::system::errors::subsystem::SubsystemError<Bls12PrecompileErrors>> {
     if input.is_empty() || !input.len().is_multiple_of(BLS12_381_PAIR_LEN) {
@@ -65,9 +62,11 @@ fn bls12_381_pairing_as_system_function_inner<
             .saturating_mul(num_pairs as u64);
     resources.charge_legacy_gas_and_native(cost_gas, cost_native)?;
 
-    let is_identity =
-        bls12_381_pairing_check(input.as_chunks::<BLS12_381_PAIR_LEN>().0, allocator, oracle)
-            .map_err(interface_error_of)?;
+    let is_identity = bls12_381_pairing_check(
+        input.as_chunks::<BLS12_381_PAIR_LEN>().0.iter().copied(),
+        oracle,
+    )
+    .map_err(interface_error_of)?;
     output
         .try_extend([0u8; 31])
         .map_err(|_| out_of_return_memory!())?;

@@ -66,14 +66,13 @@ impl<R: Resources, const USE_ADVICE: bool> SystemFunctionExt<R, Bls12PrecompileE
         resources: &mut R,
         oracle: &mut O,
         _logger: &mut L,
-        allocator: A,
+        _allocator: A,
     ) -> Result<(), zk_ee::system::errors::subsystem::SubsystemError<Bls12PrecompileErrors>> {
         cycle_marker::wrap_with_resources!("bls12_381_g1_msm", resources, {
             bls12_381_g1_msm_as_system_function_inner(
                 input,
                 output,
                 resources,
-                allocator,
                 if USE_ADVICE { Some(oracle) } else { None },
             )
         })
@@ -84,12 +83,10 @@ fn bls12_381_g1_msm_as_system_function_inner<
     D: zk_ee::common_traits::TryExtend<u8> + ?Sized,
     R: Resources,
     O: MemoryOracle,
-    A: core::alloc::Allocator + Clone,
 >(
     input: &[u8],
     output: &mut D,
     resources: &mut R,
-    allocator: A,
     oracle: Option<&mut O>,
 ) -> Result<(), zk_ee::system::errors::subsystem::SubsystemError<Bls12PrecompileErrors>> {
     if input.is_empty() || !input.len().is_multiple_of(G1_MSM_PAIR_LEN) {
@@ -113,8 +110,11 @@ fn bls12_381_g1_msm_as_system_function_inner<
     );
     resources.charge_legacy_gas_and_native(cost_gas, cost_native)?;
 
-    let result = bls12_381_g1_msm(input.as_chunks::<G1_MSM_PAIR_LEN>().0, allocator, oracle)
-        .map_err(interface_error_of)?;
+    let result = bls12_381_g1_msm(
+        input.as_chunks::<G1_MSM_PAIR_LEN>().0.iter().copied(),
+        oracle,
+    )
+    .map_err(interface_error_of)?;
 
     write_g1(result, output)?;
 
@@ -137,14 +137,13 @@ impl<R: Resources, const USE_ADVICE: bool> SystemFunctionExt<R, Bls12PrecompileE
         resources: &mut R,
         oracle: &mut O,
         _logger: &mut L,
-        allocator: A,
+        _allocator: A,
     ) -> Result<(), zk_ee::system::errors::subsystem::SubsystemError<Bls12PrecompileErrors>> {
         cycle_marker::wrap_with_resources!("bls12_381_g2_msm", resources, {
             bls12_381_g2_msm_as_system_function_inner(
                 input,
                 output,
                 resources,
-                allocator,
                 if USE_ADVICE { Some(oracle) } else { None },
             )
         })
@@ -155,12 +154,10 @@ fn bls12_381_g2_msm_as_system_function_inner<
     D: zk_ee::common_traits::TryExtend<u8> + ?Sized,
     R: Resources,
     O: MemoryOracle,
-    A: core::alloc::Allocator + Clone,
 >(
     input: &[u8],
     output: &mut D,
     resources: &mut R,
-    allocator: A,
     oracle: Option<&mut O>,
 ) -> Result<(), zk_ee::system::errors::subsystem::SubsystemError<Bls12PrecompileErrors>> {
     if input.is_empty() || !input.len().is_multiple_of(G2_MSM_PAIR_LEN) {
@@ -184,8 +181,11 @@ fn bls12_381_g2_msm_as_system_function_inner<
     );
     resources.charge_legacy_gas_and_native(cost_gas, cost_native)?;
 
-    let result = bls12_381_g2_msm(input.as_chunks::<G2_MSM_PAIR_LEN>().0, allocator, oracle)
-        .map_err(interface_error_of)?;
+    let result = bls12_381_g2_msm(
+        input.as_chunks::<G2_MSM_PAIR_LEN>().0.iter().copied(),
+        oracle,
+    )
+    .map_err(interface_error_of)?;
 
     write_g2(result, output)?;
 
