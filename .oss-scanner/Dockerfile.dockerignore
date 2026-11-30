@@ -1,0 +1,2 @@
+# Used instead of the root .dockerignore, which lets in only the crates the reproducible guest build needs, when
+# building .oss-scanner/Dockerfile. The scan needs the whole checkout, tests and .git included, so nothing is excluded.
