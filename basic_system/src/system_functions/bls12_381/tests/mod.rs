@@ -91,6 +91,73 @@ fn malformed_pairing_input_is_free() {
     );
 }
 
+/// A call with `pairs` all-zero pairs (points at infinity, zero scalars) of `pair_len` bytes
+fn execute_zero_pairs<F>(
+    pair_len: usize,
+    pairs: usize,
+) -> (
+    Result<(), SubsystemError<Bls12PrecompileErrors>>,
+    TestResources,
+)
+where
+    F: SystemFunctionExt<TestResources, Bls12PrecompileErrors>,
+{
+    let mut output = Vec::new();
+    let mut resources = TestResources::FORMAL_INFINITE;
+    let result = F::execute(
+        &vec![0u8; pair_len * pairs],
+        &mut output,
+        &mut resources,
+        &mut Unqueried,
+        &mut zk_ee::system::logger::NullLogger,
+        Global,
+    );
+    (result, resources)
+}
+
+/// One pair over the endpoint's bound is charged, then rejected as an input size error before
+/// any parsing or oracle query; the bound itself is accepted.
+fn assert_pair_bound<Advised, Plain>(pair_len: usize, bound: usize)
+where
+    Advised: SystemFunctionExt<TestResources, Bls12PrecompileErrors>,
+    Plain: SystemFunctionExt<TestResources, Bls12PrecompileErrors>,
+{
+    let (result, resources) = execute_zero_pairs::<Advised>(pair_len, bound + 1);
+    assert!(matches!(
+        result,
+        Err(SubsystemError::LeafUsage(err))
+            if err.0 == Bls12PrecompileInterfaceError::InvalidInputSize
+    ));
+    assert_ne!(resources, TestResources::FORMAL_INFINITE);
+
+    let (result, _) = execute_zero_pairs::<Plain>(pair_len, bound);
+    assert!(result.is_ok());
+}
+
+#[test]
+fn g1_msm_over_the_pair_bound_fails() {
+    assert_pair_bound::<Bls12381G1MSMPrecompile<true>, Bls12381G1MSMPrecompile<false>>(
+        G1_MSM_PAIR_LEN,
+        crypto::precompiles::MAX_BLS12_381_G1_MSM_PAIRS,
+    );
+}
+
+#[test]
+fn g2_msm_over_the_pair_bound_fails() {
+    assert_pair_bound::<Bls12381G2MSMPrecompile<true>, Bls12381G2MSMPrecompile<false>>(
+        G2_MSM_PAIR_LEN,
+        crypto::precompiles::MAX_BLS12_381_G2_MSM_PAIRS,
+    );
+}
+
+#[test]
+fn pairing_over_the_pair_bound_fails() {
+    assert_pair_bound::<Bls12381PairingCheckPrecompile<true>, Bls12381PairingCheckPrecompile<false>>(
+        BLS12_381_PAIR_LEN,
+        crypto::precompiles::MAX_BLS12_381_PAIRS,
+    );
+}
+
 /// An oracle used to verify that early errors and the non-advised path make no queries.
 pub(super) struct Unqueried;
 
