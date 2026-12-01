@@ -37,6 +37,10 @@ fn interface_error_of(error: Bls12Error) -> Bls12PrecompileSubsystemError {
         Bls12Error::InvalidFieldElement => {
             interface_error!(Bls12PrecompileInterfaceError::InvalidFieldElement)
         }
+        // the callers reject an empty input before charging, as EIP-2537's input-size error
+        Bls12Error::EmptyInput => {
+            interface_error!(Bls12PrecompileInterfaceError::InvalidInputSize)
+        }
         // More pairs than fit the endpoints' buffers, sized for EIP-7825's 2^24 gas per
         // transaction; reachable only where a chain raises `max_tx_gas_limit` above it.
         // EIP-2537 would accept such a call: here it fails, after its gas is charged.
