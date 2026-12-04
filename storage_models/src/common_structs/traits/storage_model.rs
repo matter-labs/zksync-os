@@ -23,6 +23,11 @@ pub trait StorageModel: Sized + SnapshottableIo {
     type Resources: Resources;
     type StorageCommitment: Clone + UsizeDeserializable + UsizeSerializable + core::fmt::Debug; // easier to have it here than propagate
 
+    /// The model's native byte order for slot keys and values: `true` when they are the
+    /// little-endian bytes of the U256 (byte-reversed against the big-endian
+    /// convention of the trie and the oracle).
+    const STORAGE_SLOTS_LE: bool = false;
+
     /// Reads a value from contract storage at the given address and key.
     fn storage_read(
         &mut self,
@@ -32,6 +37,21 @@ pub trait StorageModel: Sized + SnapshottableIo {
         key: &<Self::IOTypes as SystemIOTypesConfig>::StorageKey,
         oracle: &mut impl IOOracle,
     ) -> Result<<Self::IOTypes as SystemIOTypesConfig>::StorageKey, SystemError>;
+
+    /// Reads a value and hands it to `place` instead of returning it.
+    fn storage_read_and_place(
+        &mut self,
+        ee_type: ExecutionEnvironmentType,
+        resources: &mut Self::Resources,
+        address: &<Self::IOTypes as SystemIOTypesConfig>::Address,
+        key: &<Self::IOTypes as SystemIOTypesConfig>::StorageKey,
+        oracle: &mut impl IOOracle,
+        place: impl FnOnce(&<Self::IOTypes as SystemIOTypesConfig>::StorageKey),
+    ) -> Result<(), SystemError> {
+        let value = self.storage_read(ee_type, resources, address, key, oracle)?;
+        place(&value);
+        Ok(())
+    }
 
     /// Touches a storage slot without reading its value, used for warming up storage.
     fn storage_touch(

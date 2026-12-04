@@ -16,7 +16,6 @@ use alloc::collections::BTreeSet;
 use core::alloc::Allocator;
 use core::marker::PhantomData;
 use evm_interpreter::errors::EvmSubsystemError;
-use evm_interpreter::ERGS_PER_GAS;
 use ruint::aliases::B160;
 use ruint::aliases::U256;
 use storage_models::common_structs::AccountAggregateDataHash;
@@ -37,7 +36,6 @@ use zk_ee::system::Computational;
 use zk_ee::system::DeconstructionSubsystemError;
 use zk_ee::system::NonceError;
 use zk_ee::system::NonceSubsystemError;
-use zk_ee::system::Resource;
 use zk_ee::system::EIP7702_DELEGATION_MARKER;
 use zk_ee::utils::BitsOrd;
 use zk_ee::utils::Bytes32;
@@ -46,7 +44,7 @@ use zk_ee::{
     oracle::IOOracle,
     system::{
         errors::{internal::InternalError, system::SystemError},
-        AccountData, AccountDataRequest, Ergs, IOResultKeeper, Maybe, Resources,
+        AccountData, AccountDataRequest, IOResultKeeper, Maybe, Resources,
     },
     types_config::{EthereumIOTypesConfig, SystemIOTypesConfig},
 };
@@ -123,11 +121,12 @@ impl<
                 let cost: R = if evm_interpreter::utils::is_precompile(&address) {
                     R::empty() // We've charged the access already.
                 } else {
-                    let mut cost = R::from_ergs(COLD_PROPERTIES_ACCESS_EXTRA_COST_ERGS);
+                    let mut cost =
+                        R::from_legacy_gas_saturating(COLD_PROPERTIES_ACCESS_EXTRA_COST_GAS);
                     if is_selfdestruct {
                         // Selfdestruct doesn't charge for warm, but it
                         // includes the warm cost for cold access
-                        cost.add_ergs(WARM_PROPERTIES_ACCESS_COST_ERGS)
+                        cost.add_legacy_gas(WARM_PROPERTIES_ACCESS_COST_GAS)
                     }
                     cost
                 };
@@ -155,7 +154,8 @@ impl<
         })?;
         resources.with_infinite_ergs(|res| {
             // A new (empty at block start) account is a new slot in the tree.
-            policy.charge_cold_storage_read_extra(ee_type, res, charge_as_new)
+            // Only the native part matters here (ergs are infinite in this scope).
+            policy.charge_cold_storage_read_extra(ee_type, res, charge_as_new, false)
         })?;
 
         // 2. Charging the decommitment. When charging as NEW there is no
@@ -227,20 +227,19 @@ impl<
         is_selfdestruct: bool,
         observe: bool,
     ) -> Result<AddressItem<'_, A>, SystemError> {
-        let ergs = match ee_type {
-            ExecutionEnvironmentType::NoEE => Ergs::empty(),
+        let gas = match ee_type {
+            ExecutionEnvironmentType::NoEE => 0,
             ExecutionEnvironmentType::EVM =>
             // For selfdestruct, there's no warm access cost
             {
                 if is_selfdestruct {
-                    Ergs::empty()
+                    0
                 } else {
-                    WARM_PROPERTIES_ACCESS_COST_ERGS
+                    WARM_PROPERTIES_ACCESS_COST_GAS
                 }
             }
         };
-        let native = R::Native::from_computational(WARM_ACCOUNT_CACHE_ACCESS_NATIVE_COST);
-        resources.charge(&R::from_ergs_and_native(ergs, native))?;
+        resources.charge_legacy_gas_and_native(gas, WARM_ACCOUNT_CACHE_ACCESS_NATIVE_COST)?;
 
         // Conservative pre-gate for a cold access: the property IO / decommit in
         // the insertion closure run on infinite resources and the real cold charge
@@ -350,7 +349,7 @@ impl<
                     .basic
                     .considered_warm(self.current_tx_id);
                 if observe {
-                    x.element_properties_mut().mark_value_as_observed();
+                    x.element_properties_mut().mark_value_as_observed()?;
                 }
                 if is_warm == false {
                     // The initial account-cache record survives a dropped
@@ -623,7 +622,7 @@ impl<
         match ee_type {
             ExecutionEnvironmentType::NoEE => (),
             ExecutionEnvironmentType::EVM => {
-                resources.charge(&R::from_ergs(KNOWN_TO_BE_WARM_PROPERTIES_ACCESS_COST_ERGS))?
+                resources.charge_legacy_gas(KNOWN_TO_BE_WARM_PROPERTIES_ACCESS_COST_GAS)?
             }
         }
 
@@ -917,8 +916,7 @@ impl<
             ExecutionEnvironmentType::EVM => {
                 use evm_interpreter::gas_constants::CODEDEPOSIT;
                 let code_deposit_cost = CODEDEPOSIT.saturating_mul(deployed_code.len() as u64);
-                let ergs_to_spend = Ergs(code_deposit_cost.saturating_mul(ERGS_PER_GAS));
-                resources.charge(&R::from_ergs(ergs_to_spend))?;
+                resources.charge_legacy_gas(code_deposit_cost)?;
             }
         }
 
@@ -952,7 +950,7 @@ impl<
                 use crypto::sha3::Keccak256;
                 use crypto::MiniDigest;
                 let digest = Keccak256::digest(deployed_code);
-                Bytes32::from_array(digest)
+                Bytes32::from_array(*digest)
             }
         };
         let observable_bytecode_len = deployed_code.len() as u32;
@@ -1179,7 +1177,7 @@ impl<
                 use crypto::sha3::Keccak256;
                 use crypto::MiniDigest;
                 let digest = Keccak256::digest(code);
-                Bytes32::from_array(digest)
+                Bytes32::from_array(*digest)
             };
 
             let observable_bytecode_len = code.len() as u32;
@@ -1298,7 +1296,7 @@ impl<
         if should_be_deconstructed {
             account_data
                 .element_properties_mut()
-                .mark_value_as_observed();
+                .mark_value_as_observed()?;
             account_data.update(|data| {
                 data.update_metadata(|metadata| {
                     metadata.basic.is_marked_for_deconstruction = true;
@@ -1350,8 +1348,7 @@ impl<
                         && beneficiary_properties.balance == transfer_amount;
                     if beneficiary_is_empty {
                         use evm_interpreter::gas_constants::NEWACCOUNT;
-                        let ergs_to_spend = Ergs(NEWACCOUNT * ERGS_PER_GAS);
-                        resources.charge(&R::from_ergs(ergs_to_spend))?;
+                        resources.charge_legacy_gas(NEWACCOUNT)?;
                     }
                 }
             }
@@ -1402,10 +1399,11 @@ mod tests {
     use crate::system_implementation::caches::generic_pubdata_aware_plain_storage::GenericPubdataAwarePlainStorage;
     use crate::system_implementation::system::EthereumLikeStorageAccessCostModel;
     use std::alloc::Global;
-    use std::mem::size_of;
     use storage_models::common_structs::snapshottable_io::SnapshottableIo;
     use zk_ee::internal_error;
     use zk_ee::memory::stack_implementations::vec_stack::VecStackFactory;
+    use zk_ee::oracle::memory_io::host::{write_dynamic_bytes, ResponseBuffer, WriteQueryOutput};
+    use zk_ee::oracle::memory_io::MemoryOracle;
     use zk_ee::oracle::query_ids::INITIAL_STORAGE_SLOT_VALUE_QUERY_ID;
     use zk_ee::oracle::usize_serialization::{UsizeDeserializable, UsizeSerializable};
     use zk_ee::oracle::IOOracle;
@@ -1431,78 +1429,92 @@ mod tests {
         4,
     >;
 
-    struct EmptyAccountOracle;
+    /// Every slot is new, so every account is empty.
+    #[derive(Default)]
+    struct EmptyAccountOracle {
+        response: ResponseBuffer,
+    }
+
+    impl MemoryOracle for EmptyAccountOracle {
+        fn send_query(&mut self, query_id: u32, _input_word: usize) -> Result<(), InternalError> {
+            if query_id != INITIAL_STORAGE_SLOT_VALUE_QUERY_ID {
+                return Err(internal_error!("unexpected oracle query in test"));
+            }
+            let slot_data = InitialStorageSlotData::<EthereumIOTypesConfig> {
+                is_new_storage_slot: true,
+                initial_value: Bytes32::ZERO,
+            };
+            let mut response = vec![];
+            slot_data.write_output(&mut response);
+            self.response.set(response)
+        }
+
+        zk_ee::memory_oracle_response_methods!(response);
+    }
 
     impl IOOracle for EmptyAccountOracle {
-        type RawIterator<'a> = Box<dyn ExactSizeIterator<Item = usize> + 'static>;
+        type RawIterator<'a> = core::iter::Empty<usize>;
 
         fn raw_query<'a, I: UsizeSerializable + UsizeDeserializable>(
             &'a mut self,
-            query_type: u32,
+            _query_type: u32,
             _input: &I,
         ) -> Result<Self::RawIterator<'a>, InternalError> {
-            match query_type {
-                INITIAL_STORAGE_SLOT_VALUE_QUERY_ID => {
-                    let response = InitialStorageSlotData::<EthereumIOTypesConfig> {
-                        is_new_storage_slot: true,
-                        initial_value: Bytes32::ZERO,
-                    };
-                    let values: Vec<_> = response.iter().collect();
-                    Ok(Box::new(values.into_iter()))
-                }
-                _ => Err(internal_error!("unexpected oracle query in test")),
-            }
+            Err(internal_error!("unexpected oracle query in test"))
         }
     }
 
+    /// Serves one existing account: its hash as the slot value, and its encoding as the preimage.
     struct ExistingAccountOracle {
         account_hash: Bytes32,
-        preimage_words: Vec<usize>,
+        preimage: Vec<u8>,
         preimage_queries: usize,
+        response: ResponseBuffer,
     }
 
     impl ExistingAccountOracle {
         fn new(account: &AccountProperties) -> Self {
-            let encoded = account.encoding();
-            let mut padded = encoded.to_vec();
-            let word_size = size_of::<usize>();
-            padded.resize(encoded.len().div_ceil(word_size) * word_size, 0);
-            let preimage_words = padded
-                .chunks_exact(word_size)
-                .map(|chunk| usize::from_ne_bytes(chunk.try_into().unwrap()))
-                .collect();
-
             Self {
                 account_hash: account.compute_hash(),
-                preimage_words,
+                preimage: account.encoding().to_vec(),
                 preimage_queries: 0,
+                response: ResponseBuffer::default(),
             }
         }
     }
 
-    impl IOOracle for ExistingAccountOracle {
-        type RawIterator<'a> = Box<dyn ExactSizeIterator<Item = usize> + 'static>;
-
-        fn raw_query<'a, I: UsizeSerializable + UsizeDeserializable>(
-            &'a mut self,
-            query_type: u32,
-            _input: &I,
-        ) -> Result<Self::RawIterator<'a>, InternalError> {
-            match query_type {
+    impl MemoryOracle for ExistingAccountOracle {
+        fn send_query(&mut self, query_id: u32, _input_word: usize) -> Result<(), InternalError> {
+            let mut response = vec![];
+            match query_id {
                 INITIAL_STORAGE_SLOT_VALUE_QUERY_ID => {
-                    let response = InitialStorageSlotData::<EthereumIOTypesConfig> {
+                    let slot_data = InitialStorageSlotData::<EthereumIOTypesConfig> {
                         is_new_storage_slot: false,
                         initial_value: self.account_hash,
                     };
-                    let values: Vec<_> = response.iter().collect();
-                    Ok(Box::new(values.into_iter()))
+                    slot_data.write_output(&mut response);
                 }
                 crate::system_implementation::flat_storage_model::preimage_cache::FLAT_STORAGE_GENERIC_PREIMAGE_QUERY_ID => {
                     self.preimage_queries += 1;
-                    Ok(Box::new(self.preimage_words.clone().into_iter()))
+                    write_dynamic_bytes(&self.preimage, &mut response);
                 }
-                _ => Err(internal_error!("unexpected oracle query in test")),
+                _ => return Err(internal_error!("unexpected oracle query in test")),
             }
+            self.response.set(response)
+        }
+
+        zk_ee::memory_oracle_response_methods!(response);
+    }
+
+    impl IOOracle for ExistingAccountOracle {
+        type RawIterator<'a> = core::iter::Empty<usize>;
+
+        fn raw_query<'a, I: UsizeSerializable + UsizeDeserializable>(
+            &'a mut self,
+            _query_type: u32,
+            _input: &I,
+        ) -> Result<Self::RawIterator<'a>, InternalError> {
+            Err(internal_error!("unexpected oracle query in test"))
         }
     }
 
@@ -1517,7 +1529,7 @@ mod tests {
         let mut preimages_cache =
             BytecodeAndAccountDataPreimagesStorage::<TestResources, Global>::new_from_parts(Global);
         let mut account_cache = TestAccountCache::new_from_parts(Global);
-        let mut oracle = EmptyAccountOracle;
+        let mut oracle = EmptyAccountOracle::default();
         let address = B160::from_limbs([0x1234, 0, 0]);
 
         storage.begin_new_tx();

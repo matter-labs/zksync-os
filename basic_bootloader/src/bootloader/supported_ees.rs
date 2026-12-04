@@ -1,5 +1,6 @@
 use crate::bootloader::EVM_EE_BYTE;
 use errors::{EESubsystemError, InterfaceError};
+use zk_ee::system::CalleePreCheck;
 use zk_ee::{
     common_structs::{system_hooks::HooksStorage, CalleeAccountProperties},
     execution_environment_type::ExecutionEnvironmentType,
@@ -10,7 +11,8 @@ use zk_ee::{
 };
 
 #[allow(type_alias_bounds)]
-pub type SystemBoundEVMInterpreter<'a, S: EthereumLikeTypes> = evm_interpreter::Interpreter<'a, S>;
+pub type SystemBoundEVMInterpreter<'a, S: EthereumLikeTypes> =
+    evm_interpreter::v2::Interpreter<'a, S>;
 
 #[repr(u8)]
 pub enum SupportedEEVMState<'a, S: EthereumLikeTypes> {
@@ -78,7 +80,7 @@ impl<'ee, S: EthereumLikeTypes> SupportedEEVMState<'ee, S> {
         call_request: &mut ExternalCallRequest<S>,
         callstack_depth: usize,
         tracer: &mut impl Tracer<S>,
-    ) -> Result<bool, EESubsystemError>
+    ) -> Result<CalleePreCheck, EESubsystemError>
     where
         S::IO: IOSubsystemExt,
     {
@@ -158,7 +160,7 @@ impl<'ee, S: EthereumLikeTypes> SupportedEEVMState<'ee, S> {
     pub fn give_back_ergs(&mut self, resources: S::Resources) {
         assert!(resources.native().as_u64() == 0);
         match self {
-            Self::EVM(evm_frame) => evm_frame.gas.reclaim_resources(resources),
+            Self::EVM(evm_frame) => evm_frame.reclaim_resources(resources),
         }
     }
 }

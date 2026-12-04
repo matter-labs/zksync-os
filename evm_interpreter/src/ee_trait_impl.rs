@@ -5,7 +5,7 @@ use crate::gas_constants::{CALLVALUE, CALL_STIPEND, NEWACCOUNT};
 use core::fmt::Write;
 use core::mem;
 use zk_ee::common_structs::system_hooks::HooksStorage;
-use zk_ee::common_structs::CalleeAccountProperties;
+use zk_ee::common_structs::{BytecodeData, CalleeAccountProperties};
 use zk_ee::system::errors::interface::InterfaceError;
 use zk_ee::system::errors::runtime::RuntimeError;
 use zk_ee::system::errors::subsystem::SubsystemError;
@@ -46,6 +46,7 @@ impl<'ee, S: EthereumLikeTypes> ExecutionEnvironment<'ee, S, EvmErrors> for Inte
             call_value: U256::zero(),
             is_constructor: false,
             pending_os_request: None,
+            exit_code: None,
         })
     }
 
@@ -101,9 +102,15 @@ impl<'ee, S: EthereumLikeTypes> ExecutionEnvironment<'ee, S, EvmErrors> for Inte
             self.bytecode_preprocessing = bytecode_preprocessing;
         } else {
             // Execute actual decommited bytecode provided by OS
-            let bytecode = callee_account_properties.bytecode;
-            let unpadded_code_len = callee_account_properties.unpadded_code_len;
-            let artifacts_len = callee_account_properties.artifacts_len;
+            // a call always runs on loaded code; only a deployment target's code is left unloaded
+            let BytecodeData::Available {
+                bytecode,
+                unpadded_code_len,
+                artifacts_len,
+            } = callee_account_properties.bytecode
+            else {
+                return Err(internal_error!("callee code is not loaded for a call").into());
+            };
             let code_version = callee_account_properties.code_version;
 
             match code_version {
@@ -118,6 +125,20 @@ impl<'ee, S: EthereumLikeTypes> ExecutionEnvironment<'ee, S, EvmErrors> for Inte
                     self.bytecode_preprocessing = bytecode_preprocessing;
                 }
                 ARTIFACTS_CACHING_CODE_VERSION_BYTE => {
+                    let (code, bytecode_preprocessing) = BytecodePreprocessingData::parse_bytecode(
+                        bytecode,
+                        unpadded_code_len as usize,
+                        artifacts_len as usize,
+                    )?;
+                    self.bytecode = code;
+                    self.bytecode_preprocessing = bytecode_preprocessing;
+                }
+                ARTIFACTS_FROM_CODE_CACHE_CODE_VERSION_BYTE => {
+                    // charged as `DEFAULT_CODE_VERSION_BYTE` is
+                    BytecodePreprocessingData::<S::Allocator>::charge_for_artifacts(
+                        unpadded_code_len as usize,
+                        &mut available_resources,
+                    )?;
                     let (code, bytecode_preprocessing) = BytecodePreprocessingData::parse_bytecode(
                         bytecode,
                         unpadded_code_len as usize,
@@ -305,25 +326,25 @@ impl<'ee, S: EthereumLikeTypes> ExecutionEnvironment<'ee, S, EvmErrors> for Inte
             let is_callcode = call_request.is_callcode();
             let is_callcode_or_delegate = is_callcode || is_delegate;
 
-            // Positive value cost and stipend
+            // Stipend for a positive value; its cost was charged in `before_reading_callee`
             stipend = if !is_delegate && !call_request.nominal_token_value.is_zero() {
-                let positive_value_cost = S::Resources::from_ergs(Ergs(CALLVALUE * ERGS_PER_GAS));
-                resources_available_in_caller_frame.charge(&positive_value_cost)?;
-                Some(Ergs(CALL_STIPEND * ERGS_PER_GAS))
+                Some(<S::Resources as Resources>::Ergs::from_legacy_gas_saturating(CALL_STIPEND))
             } else {
                 None
             };
 
             // Account creation cost
+            let Some(callee_has_code) = callee_parameters.bytecode.has_code() else {
+                return Err(internal_error!("callee code state is unknown").into());
+            };
             let callee_is_empty = callee_parameters.nonce == 0
-                && callee_parameters.unpadded_code_len == 0
+                && !callee_has_code
                 && callee_parameters.nominal_token_balance.is_zero();
             if !is_callcode_or_delegate
                 && !call_request.nominal_token_value.is_zero()
                 && callee_is_empty
             {
-                let callee_creation_cost = S::Resources::from_ergs(Ergs(NEWACCOUNT * ERGS_PER_GAS));
-                resources_available_in_caller_frame.charge(&callee_creation_cost)?
+                resources_available_in_caller_frame.charge_legacy_gas(NEWACCOUNT)?
             }
         }
 
@@ -354,7 +375,7 @@ impl<'ee, S: EthereumLikeTypes> ExecutionEnvironment<'ee, S, EvmErrors> for Inte
         call_request: &mut ExternalCallRequest<S>,
         callstack_depth: usize,
         tracer: &mut impl Tracer<S>,
-    ) -> Result<bool, Self::SubsystemError>
+    ) -> Result<zk_ee::system::CalleePreCheck, Self::SubsystemError>
     where
         S::IO: IOSubsystemExt,
     {
@@ -369,11 +390,30 @@ impl<'ee, S: EthereumLikeTypes> ExecutionEnvironment<'ee, S, EvmErrors> for Inte
         if call_request.modifier == CallModifier::Constructor {
             if let Some(error) = constructor_pre_checks(system, call_request, callstack_depth)? {
                 emit_pre_frame_call_error(call_request, callstack_depth, tracer, &error);
-                return Ok(false);
+                return Ok(zk_ee::system::CalleePreCheck::Failed);
+            }
+        } else if callstack_depth > 0
+            && !call_request.is_delegate()
+            && !call_request.nominal_token_value.is_zero()
+        {
+            // The value transfer cost is paid before the callee is loaded (as revm does,
+            // and unlike the cold/new-account costs, which need the callee): a call that
+            // can not afford it fails without warming the callee up, and the callee is
+            // then absent from the block's witness. The entry frame (depth 0) pays it as
+            // part of the intrinsic gas instead.
+            match call_request
+                .available_resources
+                .charge_legacy_gas(CALLVALUE)
+            {
+                Ok(()) => {}
+                Err(SystemError::LeafRuntime(RuntimeError::OutOfErgs(_))) => {
+                    return Ok(zk_ee::system::CalleePreCheck::OutOfErgs);
+                }
+                Err(e) => return Err(e.into()),
             }
         }
 
-        Ok(true)
+        Ok(zk_ee::system::CalleePreCheck::Proceed)
     }
 
     fn before_executing_frame<'a, 'i: 'ee, 'h: 'ee>(
@@ -419,10 +459,14 @@ impl<'ee, S: EthereumLikeTypes> ExecutionEnvironment<'ee, S, EvmErrors> for Inte
                 };
             };
 
-            let deployee_code_len = frame_state
+            let Some(deployee_has_code) = frame_state
                 .environment_parameters
                 .callee_account_properties
-                .unpadded_code_len;
+                .bytecode
+                .has_code()
+            else {
+                return Err(internal_error!("deployment target code state is unknown").into());
+            };
             let deployee_nonce = frame_state
                 .environment_parameters
                 .callee_account_properties
@@ -433,7 +477,7 @@ impl<'ee, S: EthereumLikeTypes> ExecutionEnvironment<'ee, S, EvmErrors> for Inte
             // but we cannot perform such a check for now.
             // We need to check this here (not when we actually deploy the code)
             // because if this check fails the constructor shouldn't be executed.
-            if deployee_code_len != 0 || deployee_nonce != 0 {
+            if deployee_has_code || deployee_nonce != 0 {
                 system_log!(system, "Deployment on existing account\n",);
                 frame_state
                     .external_call
@@ -456,7 +500,7 @@ impl<'ee, S: EthereumLikeTypes> ExecutionEnvironment<'ee, S, EvmErrors> for Inte
 
 /// Checks call depth limit and caller balance.
 /// Used by both `before_reading_callee` and `before_executing_frame`.
-fn check_depth_and_balance<S: EthereumLikeTypes>(
+pub(crate) fn check_depth_and_balance<S: EthereumLikeTypes>(
     system: &mut System<S>,
     call_request: &mut ExternalCallRequest<S>,
     callstack_depth: usize,
@@ -495,7 +539,7 @@ where
 
 /// Checks that must pass before a CREATE/CREATE2 callee is read:
 /// depth, balance, and nonce overflow (read-only check).
-fn constructor_pre_checks<S: EthereumLikeTypes>(
+pub(crate) fn constructor_pre_checks<S: EthereumLikeTypes>(
     system: &mut System<S>,
     call_request: &mut ExternalCallRequest<S>,
     callstack_depth: usize,
@@ -536,7 +580,7 @@ where
 /// parent frame. This helper emits `on_new_execution_frame` / `on_call_error` /
 /// `after_execution_frame_completed` so the tracer sees a complete child frame, matching
 /// Geth's `captureBegin`/`captureEnd` bracketing for pre-check failures.
-fn emit_pre_frame_call_error<S: EthereumLikeTypes>(
+pub(crate) fn emit_pre_frame_call_error<S: EthereumLikeTypes>(
     call_request: &ExternalCallRequest<S>,
     callstack_depth: usize,
     tracer: &mut impl Tracer<S>,
@@ -558,13 +602,11 @@ fn emit_pre_frame_call_error<S: EthereumLikeTypes>(
             scratch_space_len: 0,
             callstack_depth,
             callee_account_properties: CalleeAccountProperties {
-                ee_type: 0,
-                nonce: 0,
                 nominal_token_balance: U256::ZERO.into(),
-                bytecode: &[],
+                nonce: 0,
+                bytecode: BytecodeData::Unknown,
+                ee_type: 0,
                 code_version: 0,
-                unpadded_code_len: 0,
-                artifacts_len: 0,
             },
         },
     };

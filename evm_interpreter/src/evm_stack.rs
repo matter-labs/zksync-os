@@ -19,6 +19,32 @@ pub struct EvmStack<A: Allocator> {
 }
 
 impl<A: Allocator> EvmStack<A> {
+    /// First slot of the stack buffer. The slots `..depth()` are initialized.
+    #[inline(always)]
+    pub(crate) fn base_ptr(&mut self) -> *mut U256 {
+        self.buffer.as_mut_ptr().cast::<U256>()
+    }
+
+    /// First slot of the stack buffer, for reading
+    #[inline(always)]
+    pub(crate) fn as_ptr(&self) -> *const U256 {
+        self.buffer.as_ptr().cast::<U256>()
+    }
+
+    /// Number of values on the stack
+    #[inline(always)]
+    pub(crate) fn depth(&self) -> usize {
+        self.len
+    }
+
+    /// # Safety
+    /// The first `depth` slots of the buffer must be initialized, and `depth <= STACK_SIZE`.
+    #[inline(always)]
+    pub(crate) unsafe fn set_depth(&mut self, depth: usize) {
+        debug_assert!(depth <= STACK_SIZE);
+        self.len = depth;
+    }
+
     pub(crate) fn new_in(allocator: A) -> Self {
         Self {
             buffer: Box::new_in([const { MaybeUninit::uninit() }; STACK_SIZE], allocator),
@@ -127,6 +153,23 @@ impl<A: Allocator> EvmStack<A> {
             self.len = offset;
 
             Ok(p0)
+        }
+    }
+
+    /// Pops two values whose slots the caller may use as scratch
+    #[inline(always)]
+    pub fn pop_2_mut(&'_ mut self) -> Result<(&'_ mut U256, &'_ mut U256), ExitCode> {
+        unsafe {
+            if self.len < 2 {
+                return Err(EvmError::StackUnderflow.into());
+            }
+            let mut offset = self.len - 1;
+            let p0 = self.buffer.get_unchecked_mut(offset).as_mut_ptr();
+            offset -= 1;
+            let p1 = self.buffer.get_unchecked_mut(offset).as_mut_ptr();
+            self.len = offset;
+
+            Ok((&mut *p0, &mut *p1))
         }
     }
 

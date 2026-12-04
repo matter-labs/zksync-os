@@ -120,6 +120,14 @@ impl U256 {
         self.0.as_limbs()
     }
 
+    /// The low 32 bits if the value fits into them. Measured against a bigint
+    /// precompile subtraction: the word test is as cheap in cycles and adds no
+    /// delegation work.
+    #[inline(always)]
+    pub fn try_to_u32(&self) -> Option<u32> {
+        self.try_to_u32_portable()
+    }
+
     #[inline(always)]
     pub fn as_limbs_mut(&mut self) -> &mut [u64; 4] {
         self.0.as_limbs_mut()
@@ -133,6 +141,12 @@ impl U256 {
     #[inline(always)]
     pub fn is_one(&self) -> bool {
         self.0.is_one()
+    }
+
+    /// `self == 2^256 - 1`
+    #[inline(always)]
+    pub fn is_max(&self) -> bool {
+        self.0.is_max()
     }
 
     #[inline(always)]
@@ -158,6 +172,15 @@ impl U256 {
     #[inline(always)]
     pub fn overflowing_sub_assign(&mut self, rhs: &Self) -> bool {
         self.0.overflowing_sub_assign(&rhs.0)
+    }
+
+    #[inline(always)]
+    pub fn overflowing_sub_assign_with_borrow_propagation(
+        &mut self,
+        rhs: &Self,
+        borrow: bool,
+    ) -> bool {
+        self.0.overflowing_sub_assign_with_borrow(&rhs.0, borrow)
     }
 
     #[inline(always)]
@@ -190,6 +213,13 @@ impl U256 {
     #[inline(always)]
     pub fn widening_mul_assign_into(&mut self, high: &mut Self, rhs: &Self) {
         self.0.widening_mul_assign_into(&mut high.0, &rhs.0);
+    }
+
+    /// `self = (self * rhs) mod 2^256`; returns whether the full product did not fit
+    /// (the high half is non-zero).
+    #[inline(always)]
+    pub fn mul_low_assign_overflows(&mut self, rhs: &Self) -> bool {
+        self.0.mul_low_assign(&rhs.0)
     }
 
     #[inline(always)]
@@ -230,8 +260,65 @@ impl U256 {
         }
     }
 
+    #[inline(always)]
     pub fn from_be_bytes(input: &[u8; 32]) -> Self {
         Self(DelegatedU256::from_be_bytes(input))
+    }
+
+    /// Overwrites `self` with the big-endian integer, in place (there is no value on the stack to
+    /// move from), and word by word: the most significant word of the input is the top word
+    /// of the little-endian limbs, byte-reversed.
+    #[inline(always)]
+    pub fn assign_from_be_bytes(&mut self, input: &[u8; 32]) {
+        // SAFETY: `self` is an aligned slot, `input` is 32 readable bytes
+        unsafe { DelegatedU256::write_be_bytes_into_slot(input.as_ptr(), &mut self.0 as *mut _) }
+    }
+
+    /// Writes the big-endian integer at `src` into the slot `dst`.
+    ///
+    /// # Safety
+    /// `src` must be readable for 32 bytes, `dst` must be 32 bytes aligned and writable;
+    /// source and destination must not overlap.
+    #[inline(always)]
+    pub unsafe fn write_be_bytes_into_slot(src: *const u8, dst: *mut Self) {
+        unsafe { DelegatedU256::write_be_bytes_into_slot(src, dst.cast()) }
+    }
+
+    /// Reverses the 32 bytes of the slot `ptr`.
+    ///
+    /// # Safety
+    /// `ptr` must be 32 bytes aligned and initialized.
+    #[inline(always)]
+    pub unsafe fn bytereverse_in_place(ptr: *mut Self) {
+        unsafe { DelegatedU256::bytereverse_in_place(ptr.cast()) }
+    }
+
+    /// Copies 32 bytes at `src` (any alignment) into the slot `dst` as they are.
+    ///
+    /// # Safety
+    /// `src` must be readable for 32 bytes, `dst` must be 32 bytes aligned and writable.
+    #[inline(always)]
+    pub unsafe fn copy_bytes_into_slot(src: *const u8, dst: *mut Self) {
+        unsafe { DelegatedU256::copy_bytes_into_slot(src, dst.cast()) }
+    }
+
+    /// Writes the slot `src` as 32 big-endian bytes at `dst`; the slot may be mangled.
+    ///
+    /// # Safety
+    /// `src` must be 32 bytes aligned and initialized, `dst` must be writable for 32 bytes;
+    /// they must not overlap.
+    #[inline(always)]
+    pub unsafe fn write_slot_as_be_bytes(src: *mut Self, dst: *mut u8) {
+        unsafe { DelegatedU256::write_slot_as_be_bytes(src.cast(), dst) }
+    }
+
+    /// Copies the slot `src` to 32 bytes at `dst` (any alignment).
+    ///
+    /// # Safety
+    /// `src` must be 32 bytes aligned and initialized, `dst` must be writable for 32 bytes.
+    #[inline(always)]
+    pub unsafe fn copy_slot_to_bytes(src: *const Self, dst: *mut u8) {
+        unsafe { DelegatedU256::copy_slot_to_bytes(src.cast(), dst) }
     }
 
     pub fn from_le_bytes(input: &[u8; 32]) -> Self {
@@ -242,12 +329,21 @@ impl U256 {
         self.0.to_le_bytes()
     }
 
+    #[inline(always)]
     pub fn to_be_bytes(&self) -> [u8; 32] {
         self.0.to_be_bytes()
     }
 
+    #[inline(always)]
     pub fn write_be_bytes_into(&self, dst: &mut [u8; 32]) {
         self.0.write_be_bytes_into(dst);
+    }
+
+    /// Writes the big-endian bytes of the value into `dst`, byte-reversing `self` in
+    /// place on the way (no scratch copy): for a value the caller no longer needs.
+    #[inline(always)]
+    pub fn bytereverse_and_write_le(&mut self, dst: &mut [u8; 32]) {
+        self.0.bytereverse_and_write_le(dst);
     }
 
     pub fn bit_len(&self) -> usize {
@@ -487,14 +583,32 @@ impl<'a> BitOrAssign<&'a U256> for U256 {
 }
 
 impl ShrAssign<u32> for U256 {
+    /// One multiplication delegation: the high half of `self * 2^(256 - rhs)` is the shift
     #[inline(always)]
     fn shr_assign(&mut self, rhs: u32) {
-        self.0 >>= rhs;
+        if rhs == 0 {
+            return;
+        }
+        if rhs >= 256 {
+            self.0.write_zero();
+            return;
+        }
+        self.0
+            .mul_high_assign(&delegated_u256::POW2[(256 - rhs) as usize]);
     }
 }
 
 impl ShlAssign<u32> for U256 {
+    /// One multiplication delegation: the low half of `self * 2^rhs` is the shift
+    #[inline(always)]
     fn shl_assign(&mut self, rhs: u32) {
-        self.0 <<= rhs;
+        if rhs == 0 {
+            return;
+        }
+        if rhs >= 256 {
+            self.0.write_zero();
+            return;
+        }
+        let _ = self.0.mul_low_assign(&delegated_u256::POW2[rhs as usize]);
     }
 }

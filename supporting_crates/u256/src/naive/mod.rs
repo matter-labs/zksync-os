@@ -58,6 +58,16 @@ impl U256 {
         }
     }
 
+    /// Same as `write_into_ptr`; the source location does not matter on this backend.
+    ///
+    /// # Safety
+    /// `dst` must be valid for a write of `Self`.
+    pub unsafe fn write_into_ptr_unchecked(dst: *mut Self, source: &Self) {
+        unsafe {
+            dst.write(Self(source.0));
+        }
+    }
+
     /// # Safety
     /// `a` and `b` must be valid, properly aligned pointers to initialized `Self` values.
     pub unsafe fn swap_in_place(a: *mut Self, b: *mut Self) {
@@ -87,6 +97,54 @@ impl U256 {
         }
     }
 
+    /// Reverses the 32 bytes of the slot `ptr`.
+    ///
+    /// # Safety
+    /// `ptr` must be aligned and initialized.
+    #[inline(always)]
+    pub unsafe fn bytereverse_in_place(ptr: *mut Self) {
+        unsafe { (*ptr).bytereverse() }
+    }
+
+    /// Writes the big-endian integer at `src` into the slot `dst`.
+    ///
+    /// # Safety
+    /// `src` must be readable for 32 bytes, `dst` must be aligned and writable.
+    #[inline(always)]
+    pub unsafe fn write_be_bytes_into_slot(src: *const u8, dst: *mut Self) {
+        unsafe { dst.write(Self::from_be_bytes(&*src.cast::<[u8; 32]>())) }
+    }
+
+    /// Copies 32 bytes at `src` (any alignment) into the slot `dst` as they are.
+    ///
+    /// # Safety
+    /// `src` must be readable for 32 bytes, `dst` must be aligned and writable.
+    #[inline(always)]
+    pub unsafe fn copy_bytes_into_slot(src: *const u8, dst: *mut Self) {
+        unsafe { core::ptr::copy_nonoverlapping(src, dst.cast::<u8>(), 32) }
+    }
+
+    /// Writes the slot `src` as 32 big-endian bytes at `dst`; the slot may be mangled.
+    ///
+    /// # Safety
+    /// `src` must be aligned and initialized, `dst` must be writable for 32 bytes.
+    #[inline(always)]
+    pub unsafe fn write_slot_as_be_bytes(src: *mut Self, dst: *mut u8) {
+        unsafe {
+            let bytes = (*src).to_be_bytes();
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 32)
+        }
+    }
+
+    /// Copies the slot `src` to 32 bytes at `dst` (any alignment).
+    ///
+    /// # Safety
+    /// `src` must be aligned and initialized, `dst` must be writable for 32 bytes.
+    #[inline(always)]
+    pub unsafe fn copy_slot_to_bytes(src: *const Self, dst: *mut u8) {
+        unsafe { core::ptr::copy_nonoverlapping(src.cast::<u8>(), dst, 32) }
+    }
+
     #[inline(always)]
     pub fn write_zero(into: &mut Self) {
         *into = Self::ZERO;
@@ -102,7 +160,12 @@ impl U256 {
         self.0.as_limbs()
     }
 
+    /// The low 32 bits if the value fits into them.
     #[inline(always)]
+    pub fn try_to_u32(&self) -> Option<u32> {
+        self.try_to_u32_portable()
+    }
+
     pub fn as_limbs_mut(&mut self) -> &mut [u64; 4] {
         unsafe { self.0.as_limbs_mut() }
     }
@@ -115,6 +178,12 @@ impl U256 {
     #[inline(always)]
     pub fn is_one(&self) -> bool {
         self.0 == ruint::aliases::U256::ONE
+    }
+
+    /// `self == 2^256 - 1`
+    #[inline(always)]
+    pub fn is_max(&self) -> bool {
+        self.0 == ruint::aliases::U256::MAX
     }
 
     #[inline(always)]
@@ -171,6 +240,15 @@ impl U256 {
         high.as_limbs_mut().copy_from_slice(&t.as_limbs()[4..8]);
     }
 
+    /// `self = (self * rhs) mod 2^256`; returns whether the full product did not fit
+    /// (the high half is non-zero).
+    #[inline(always)]
+    pub fn mul_low_assign_overflows(&mut self, rhs: &Self) -> bool {
+        let t: ruint::aliases::U512 = self.0.widening_mul(rhs.0);
+        self.as_limbs_mut().copy_from_slice(&t.as_limbs()[0..4]);
+        t.as_limbs()[4..8].iter().any(|limb| *limb != 0)
+    }
+
     #[inline(always)]
     pub fn widening_mul_assign(&mut self, rhs: &Self) -> Self {
         let t: ruint::aliases::U512 = self.0.widening_mul(rhs.0);
@@ -188,6 +266,18 @@ impl U256 {
     ) -> bool {
         let (t, of1) = self.0.overflowing_add(rhs.0);
         let (t, of2) = t.overflowing_add(ruint::aliases::U256::from(carry as u64));
+        self.0 = t;
+        of1 | of2
+    }
+
+    #[inline(always)]
+    pub fn overflowing_sub_assign_with_borrow_propagation(
+        &mut self,
+        rhs: &Self,
+        borrow: bool,
+    ) -> bool {
+        let (t, of1) = self.0.overflowing_sub(rhs.0);
+        let (t, of2) = t.overflowing_sub(ruint::aliases::U256::from(borrow as u64));
         self.0 = t;
         of1 | of2
     }
@@ -223,6 +313,12 @@ impl U256 {
         Self(ruint::aliases::U256::from_be_bytes::<32>(*input))
     }
 
+    /// Overwrites `self` with the big-endian integer
+    #[inline(always)]
+    pub fn assign_from_be_bytes(&mut self, input: &[u8; 32]) {
+        *self = Self::from_be_bytes(input);
+    }
+
     pub fn from_le_bytes(input: &[u8; 32]) -> Self {
         Self(ruint::aliases::U256::from_le_bytes::<32>(*input))
     }
@@ -233,6 +329,13 @@ impl U256 {
 
     pub fn to_be_bytes(&self) -> [u8; 32] {
         self.0.to_be_bytes()
+    }
+
+    /// Writes the big-endian bytes of the value into `dst`; `self` is left byte-reversed.
+    #[inline(always)]
+    pub fn bytereverse_and_write_le(&mut self, dst: &mut [u8; 32]) {
+        self.bytereverse();
+        dst.copy_from_slice(&self.to_le_bytes());
     }
 
     pub fn write_be_bytes_into(&self, dst: &mut [u8; 32]) {

@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), no_std)]
 
 mod arithmetic;
+pub mod byte_order;
 mod copy;
 mod delegation;
 mod utils;
@@ -14,7 +15,3 @@ pub struct DelegatedU256([u64; 4]);
 pub use arithmetic::*;
 pub use copy::*;
 pub use delegation::*;
-
-pub fn init() {
-    arithmetic::init();
-}

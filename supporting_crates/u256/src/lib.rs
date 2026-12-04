@@ -4,6 +4,8 @@
 
 mod conversions;
 
+pub use delegated_u256::byte_order;
+
 #[cfg(any(not(feature = "delegation"), not(target_arch = "riscv32"), test))]
 mod naive;
 
@@ -15,12 +17,6 @@ mod risc_v;
 
 #[cfg(all(feature = "delegation", target_arch = "riscv32"))]
 pub use self::risc_v::U256;
-
-#[inline(always)]
-pub fn init() {
-    #[cfg(all(feature = "delegation", target_arch = "riscv32"))]
-    delegated_u256::init();
-}
 
 #[derive(Debug)]
 pub struct BitIteratorBE<Slice: AsRef<[u64]>> {
@@ -76,8 +72,6 @@ mod tests {
 
     #[test]
     fn compare_arithmetic() {
-        delegated_u256::init();
-
         assert_eq!(naive::U256::ZERO.as_limbs(), risc_v::U256::ZERO.as_limbs());
         assert_eq!(naive::U256::ONE.as_limbs(), risc_v::U256::ONE.as_limbs());
 
@@ -412,6 +406,29 @@ mod tests {
             let x2 = risc_v::U256::from_le_bytes(&bytes);
 
             prop_assert_eq!(format!("{x1}"), format!("{x2}"));
+        })
+    }
+
+    #[test]
+    fn assign_from_be_bytes() {
+        proptest!(|(bytes: [u8; 32], garbage: [u64; 4])| {
+            let expected_1 = naive::U256::from_be_bytes(&bytes);
+            let expected_2 = risc_v::U256::from_be_bytes(&bytes);
+
+            // the input at every alignment, as the word-aligned one takes another path
+            let mut buffer = [0u8; 40];
+            for offset in 0..8 {
+                buffer[offset..][..32].copy_from_slice(&bytes);
+                let input: &[u8; 32] = buffer[offset..][..32].try_into().unwrap();
+
+                let (mut x1, mut x2) = from_limbs(garbage);
+                x1.assign_from_be_bytes(input);
+                x2.assign_from_be_bytes(input);
+
+                prop_assert_eq!(x1.as_limbs(), expected_1.as_limbs());
+                prop_assert_eq!(x2.as_limbs(), expected_2.as_limbs());
+                prop_assert_eq!(x1.as_limbs(), x2.as_limbs());
+            }
         })
     }
 

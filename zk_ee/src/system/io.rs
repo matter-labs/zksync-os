@@ -32,6 +32,11 @@ pub trait IOSubsystem: Sized {
     type IOTypes: SystemIOTypesConfig;
     type StateSnapshot;
 
+    /// Byte order of slot keys and values in the "raw" storage entry points below:
+    /// `true` means the little-endian bytes of the U256, `false` big-endian. The
+    /// non-raw entry points always take and return big-endian.
+    const STORAGE_SLOTS_LE: bool = false;
+
     /// Read value from storage at a given slot (address, key).
     fn storage_read<const TRANSIENT: bool>(
         &mut self,
@@ -40,6 +45,49 @@ pub trait IOSubsystem: Sized {
         address: &<Self::IOTypes as SystemIOTypesConfig>::Address,
         key: &<Self::IOTypes as SystemIOTypesConfig>::StorageKey,
     ) -> Result<<Self::IOTypes as SystemIOTypesConfig>::StorageValue, SystemError>;
+
+    /// Reads a storage slot and hands the value to `place` instead of returning it, so
+    /// the caller can write it straight into its destination (e.g. a stack slot)
+    /// without the value being copied out of the cache first.
+    fn storage_read_and_place<const TRANSIENT: bool>(
+        &mut self,
+        ee_type: ExecutionEnvironmentType,
+        resources: &mut Self::Resources,
+        address: &<Self::IOTypes as SystemIOTypesConfig>::Address,
+        key: &<Self::IOTypes as SystemIOTypesConfig>::StorageKey,
+        place: impl FnOnce(&<Self::IOTypes as SystemIOTypesConfig>::StorageValue),
+    ) -> Result<(), SystemError> {
+        let value = self.storage_read::<TRANSIENT>(ee_type, resources, address, key)?;
+        place(&value);
+        Ok(())
+    }
+
+    /// [`Self::storage_read_and_place`] with the key and the value in the raw byte order
+    /// (`STORAGE_SLOTS_LE`): the interpreter's entry point, which then converts nothing
+    /// when the model's order is its own.
+    fn storage_read_raw_and_place<const TRANSIENT: bool>(
+        &mut self,
+        ee_type: ExecutionEnvironmentType,
+        resources: &mut Self::Resources,
+        address: &<Self::IOTypes as SystemIOTypesConfig>::Address,
+        key: &<Self::IOTypes as SystemIOTypesConfig>::StorageKey,
+        place: impl FnOnce(&<Self::IOTypes as SystemIOTypesConfig>::StorageValue),
+    ) -> Result<(), SystemError> {
+        self.storage_read_and_place::<TRANSIENT>(ee_type, resources, address, key, place)
+    }
+
+    /// [`Self::storage_write`] with the key and the value in the raw byte order
+    /// (`STORAGE_SLOTS_LE`).
+    fn storage_write_raw<const TRANSIENT: bool>(
+        &mut self,
+        ee_type: ExecutionEnvironmentType,
+        resources: &mut Self::Resources,
+        address: &<Self::IOTypes as SystemIOTypesConfig>::Address,
+        key: &<Self::IOTypes as SystemIOTypesConfig>::StorageKey,
+        value_to_write: &<Self::IOTypes as SystemIOTypesConfig>::StorageValue,
+    ) -> Result<(), SystemError> {
+        self.storage_write::<TRANSIENT>(ee_type, resources, address, key, value_to_write)
+    }
 
     /// Write value in the storage at a given slot (address, key).
     fn storage_write<const TRANSIENT: bool>(
@@ -344,6 +392,10 @@ impl<A, B, C, D, E, F, G, H, I, J, K>
         AccountDataRequest(PhantomData)
     }
 
+    /// Requests the length of the code artifacts (the jumpdest analysis), and is thereby the
+    /// request to have them: a storage model that computes the artifacts for the code it
+    /// serves does so only for requests that include this. Requests that only observe the
+    /// code (`EXTCODESIZE`, `EXTCODECOPY`) should not include it.
     pub fn with_artifacts_len(
         self,
     ) -> AccountDataRequest<AccountData<A, B, C, D, E, F, Just<u32>, H, I, J, K>> {

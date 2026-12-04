@@ -1,11 +1,12 @@
 use super::*;
 
 use alloc::vec::Vec;
-use evm_interpreter::ERGS_PER_GAS;
 use ruint::aliases::U256;
 use zk_ee::common_traits::TryExtend;
+use zk_ee::oracle::memory_io::host::{read_querier_word, QuerierMemory};
 use zk_ee::oracle::query_ids::ADVICE_SUBSPACE_MASK;
 use zk_ee::oracle::IOOracle;
+use zk_ee::system::errors::internal::InternalError;
 use zk_ee::system::logger::Logger;
 use zk_ee::system::SystemFunctionExt;
 use zk_ee::{
@@ -14,14 +15,34 @@ use zk_ee::{
     system::{
         base_system_functions::ModExpErrors,
         errors::{subsystem::SubsystemError, system::SystemError},
-        Computational, Ergs, ModExpInterfaceError, Resource,
+        Computational, ErgsResource, ModExpInterfaceError, Resource,
     },
 };
 
 use crate::cost_constants::{
-    MODEXP_BASE_NATIVE_COST, MODEXP_MINIMAL_COST_ERGS, MODEXP_PER_OP_DIGIT_SQ_NATIVE_COST,
+    MODEXP_BASE_NATIVE_COST, MODEXP_MINIMAL_COST_GAS, MODEXP_PER_OP_DIGIT_SQ_NATIVE_COST,
     MODEXP_PER_OP_OVERHEAD_NATIVE_COST,
 };
+
+#[cfg(target_arch = "riscv32")]
+#[repr(align(4))]
+struct AlignedBytes([u8; 32]);
+
+#[cfg(target_arch = "riscv32")]
+impl core::ops::Deref for AlignedBytes {
+    type Target = [u8; 32];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(target_arch = "riscv32")]
+impl core::ops::DerefMut for AlignedBytes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 /// Count the bit length and popcount of a big-endian byte slice,
 /// skipping leading zero bytes.
@@ -82,7 +103,7 @@ fn modexp_initial_reduction_native_cost(quotient_digits: u64, modulus_digits: u6
         .div_ceil(2)
 }
 
-fn strip_leading_zeroes(bytes: &[u8]) -> &[u8] {
+pub(super) fn strip_leading_zeroes(bytes: &[u8]) -> &[u8] {
     let first_nonzero = bytes
         .iter()
         .position(|&byte| byte != 0)
@@ -128,17 +149,19 @@ fn requires_initial_reduction(base: &[u8], modulus: &[u8]) -> bool {
 pub const MODEXP_ADVICE_QUERY_ID: u32 = ADVICE_SUBSPACE_MASK | 0x10;
 
 /// Parameters for modular exponentiation oracle query
-/// Used to request division advice for big integer operations during modexp
+/// Used to request division advice for big integer operations during modexp. The querier sends the
+/// address of a `ModExpAdviceParamsGeneric<usize>`, and the oracle answers with the lengths of the
+/// quotient and of the remainder in `u32` words, then their words (little-endian).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ModExpAdviceParamsGeneric<W> {
     pub op: W,          // Operation type (0 = division)
     pub a_ptr: W,       // Pointer to dividend
-    pub a_len: W,       // Length of dividend in words
+    pub a_len: W,       // Length of dividend in 256-bit digits
     pub b_ptr: W,       // Pointer to divisor
-    pub b_len: W,       // Length of divisor in words
+    pub b_len: W,       // Length of divisor in 256-bit digits
     pub modulus_ptr: W, // Pointer to modulus
-    pub modulus_len: W, // Length of modulus in words
+    pub modulus_len: W, // Length of modulus in 256-bit digits
 }
 
 /// Used for proving (RISC-V 32-bit)
@@ -146,6 +169,31 @@ pub type ModExpAdviceParams = ModExpAdviceParamsGeneric<u32>;
 
 /// Used for native execution (64-bit)
 pub type ModExpAdviceParams64 = ModExpAdviceParamsGeneric<u64>;
+
+/// The request of a modexp advice query, as the oracle reads it through the input word: the address
+/// of a `ModExpAdviceParamsGeneric<usize>` of the querier, whose fields are querier words.
+pub fn read_modexp_advice_params<M: QuerierMemory + ?Sized>(
+    memory: &M,
+    address: usize,
+) -> Result<ModExpAdviceParamsGeneric<usize>, InternalError> {
+    let word_size = memory.word_size();
+    let field = |index: usize| {
+        let field_address = index
+            .checked_mul(word_size)
+            .and_then(|offset| address.checked_add(offset))
+            .ok_or_else(|| internal_error!("querier address overflows"))?;
+        read_querier_word(memory, field_address)
+    };
+    Ok(ModExpAdviceParamsGeneric {
+        op: field(0)?,
+        a_ptr: field(1)?,
+        a_len: field(2)?,
+        b_ptr: field(3)?,
+        b_len: field(4)?,
+        modulus_ptr: field(5)?,
+        modulus_len: field(6)?,
+    })
+}
 
 pub mod advice;
 
@@ -220,7 +268,7 @@ fn modexp_as_system_function_inner<
 ) -> Result<(), SubsystemError<ModExpErrors>> {
     // Check at least we have min gas
     let minimal_native = <R::Native as Computational>::from_computational(MODEXP_BASE_NATIVE_COST);
-    if !resources.ergs().has_enough(&MODEXP_MINIMAL_COST_ERGS) {
+    if resources.legacy_gas() < MODEXP_MINIMAL_COST_GAS {
         return Err(out_of_ergs_error!().into());
     }
     if !resources.native().has_enough(&minimal_native) {
@@ -235,20 +283,38 @@ fn modexp_as_system_function_inner<
 
     // Extract the header
     let mut input_it = input.iter();
+    #[cfg(target_arch = "riscv32")]
+    let mut base_len = AlignedBytes([0u8; 32]);
+    #[cfg(not(target_arch = "riscv32"))]
     let mut base_len = [0u8; 32];
     for (dst, src) in base_len.iter_mut().zip(&mut input_it) {
         *dst = *src;
     }
+    #[cfg(target_arch = "riscv32")]
+    let mut exp_len = AlignedBytes([0u8; 32]);
+    #[cfg(not(target_arch = "riscv32"))]
     let mut exp_len = [0u8; 32];
     for (dst, src) in exp_len.iter_mut().zip(&mut input_it) {
         *dst = *src;
     }
+    #[cfg(target_arch = "riscv32")]
+    let mut mod_len = AlignedBytes([0u8; 32]);
+    #[cfg(not(target_arch = "riscv32"))]
     let mut mod_len = [0u8; 32];
     for (dst, src) in mod_len.iter_mut().zip(&mut input_it) {
         *dst = *src;
     }
+    #[cfg(target_arch = "riscv32")]
+    let base_len = U256::from_limbs(u256::byte_order::be_bytes_to_le_limbs(&base_len));
+    #[cfg(not(target_arch = "riscv32"))]
     let base_len = U256::from_be_bytes(base_len);
+    #[cfg(target_arch = "riscv32")]
+    let exp_len = U256::from_limbs(u256::byte_order::be_bytes_to_le_limbs(&exp_len));
+    #[cfg(not(target_arch = "riscv32"))]
     let exp_len = U256::from_be_bytes(exp_len);
+    #[cfg(target_arch = "riscv32")]
+    let mod_len = U256::from_limbs(u256::byte_order::be_bytes_to_le_limbs(&mod_len));
+    #[cfg(not(target_arch = "riscv32"))]
     let mod_len = U256::from_be_bytes(mod_len);
 
     // Cast base and modulus to usize, it does not make sense to handle larger values
@@ -297,11 +363,21 @@ fn modexp_as_system_function_inner<
         // get right padded bytes so if data.len is less then exp_len we will get right padded zeroes.
         let exp_it = input.get(base_len..).unwrap_or_default().iter();
         // If exp_len is less then 32 bytes get only exp_len bytes and do left padding.
+        #[cfg(target_arch = "riscv32")]
+        let mut out = AlignedBytes([0u8; 32]);
+        #[cfg(not(target_arch = "riscv32"))]
         let mut out = [0u8; 32];
         for (dst, src) in out[32 - exp_highp_len..].iter_mut().zip(exp_it) {
             *dst = *src;
         }
-        U256::from_be_bytes(out)
+        #[cfg(target_arch = "riscv32")]
+        {
+            U256::from_limbs(u256::byte_order::be_bytes_to_le_limbs(&out))
+        }
+        #[cfg(not(target_arch = "riscv32"))]
+        {
+            U256::from_be_bytes(out)
+        }
     };
 
     // Gate the operand allocations on available resources *before* allocating
@@ -311,7 +387,8 @@ fn modexp_as_system_function_inner<
     // an input declaring large lengths with a minimal payload from forcing
     // large allocations / zero-fills before any commensurate charge (relevant
     // when the EIP-7823 length cap is not enabled).
-    let ergs = ergs_cost(base_len as u64, exp_len as u64, mod_len as u64, &exp_highp)?;
+    let gas = gas_cost(base_len as u64, exp_len as u64, mod_len as u64, &exp_highp)?;
+    let ergs = <R::Ergs as ErgsResource>::from_legacy_gas(gas).ok_or(out_of_ergs_error!())?;
     let conservative_native =
         native_cost::<R>(base_len as u64, exp_len as u64, mod_len as u64, &exp_highp)?;
     if !resources.ergs().has_enough(&ergs) {
@@ -387,14 +464,14 @@ fn modexp_as_system_function_inner<
     Ok(())
 }
 
-/// Computes the ergs cost for modexp (Fusaka repricing, EIP-7883).
+/// Computes the gas cost for modexp (Fusaka repricing, EIP-7883).
 /// Returns an OOG error if there's an arithmetic overflow.
-pub fn ergs_cost(
+pub fn gas_cost(
     base_size: u64,
     exp_size: u64,
     mod_size: u64,
     exp_highp: &U256,
-) -> Result<Ergs, SystemError> {
+) -> Result<u64, SystemError> {
     let multiplication_complexity = {
         let max_length = core::cmp::max(base_size, mod_size);
         if max_length <= 32 {
@@ -425,9 +502,7 @@ pub fn ergs_cost(
     let computed_gas = multiplication_complexity
         .checked_mul(iteration_count)
         .ok_or(out_of_ergs_error!())?;
-    let gas = core::cmp::max(500, computed_gas);
-    let ergs = gas.checked_mul(ERGS_PER_GAS).ok_or(out_of_ergs_error!())?;
-    Ok(Ergs(ergs))
+    Ok(core::cmp::max(500, computed_gas))
 }
 
 /// Computes the native cost for modexp by scanning the exponent.
@@ -517,13 +592,15 @@ mod tests {
             runtime::{FatalRuntimeError, RuntimeError},
             subsystem::SubsystemError,
         },
-        NullLogger, Resources,
+        Ergs, NullLogger, Resources,
     };
 
     type TestResources = BaseResources<DecreasingNative>;
 
     struct DummyOracle;
     struct AlwaysFailDst;
+
+    impl zk_ee::oracle::memory_io::MemoryOracle for DummyOracle {}
 
     impl IOOracle for DummyOracle {
         type RawIterator<'a> = Box<dyn ExactSizeIterator<Item = usize> + 'static>;
@@ -590,7 +667,7 @@ mod tests {
         let input = modexp_input(&[2], &[1], &[3]);
         let mut output = Vec::new();
         let mut resources = TestResources::from_ergs_and_native(
-            MODEXP_MINIMAL_COST_ERGS,
+            Ergs::from_legacy_gas_saturating(MODEXP_MINIMAL_COST_GAS),
             DecreasingNative::from_computational(MODEXP_BASE_NATIVE_COST - 1),
         );
 

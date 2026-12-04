@@ -1,9 +1,6 @@
 #![cfg_attr(not(feature = "testing"), no_std)]
 #![feature(allocator_api)]
-#![feature(iter_advance_by)]
 #![allow(incomplete_features)]
-#![feature(vec_push_within_capacity)]
-#![feature(slice_swap_unchecked)]
 #![allow(clippy::new_without_default)]
 #![allow(clippy::needless_lifetimes)]
 #![allow(clippy::needless_borrow)]
@@ -36,10 +33,10 @@ use u256::U256;
 use zk_ee::execution_environment_type::ExecutionEnvironmentType;
 use zk_ee::memory::slice_vec::SliceVec;
 use zk_ee::system::errors::root_cause::{GetRootCause, RootCause};
-use zk_ee::system::errors::runtime::RuntimeError;
+use zk_ee::system::errors::runtime::{FatalRuntimeError, RuntimeError};
 use zk_ee::system::errors::{internal::InternalError, system::SystemError};
 use zk_ee::system::evm::{EvmFrameInterface, EvmStackInterface};
-use zk_ee::system::{Ergs, EthereumLikeTypes, Resource, Resources, System, SystemTypes};
+use zk_ee::system::{ErgsResource, EthereumLikeTypes, Resource, Resources, System, SystemTypes};
 
 use alloc::vec::Vec;
 use zk_ee::utils::*;
@@ -60,6 +57,7 @@ pub mod opcodes;
 pub mod precompile_addresses;
 pub mod u256_helpers;
 pub mod utils;
+pub mod v2;
 
 pub(crate) const THIS_EE_TYPE: ExecutionEnvironmentType = ExecutionEnvironmentType::EVM;
 
@@ -68,6 +66,12 @@ pub const DEFAULT_CODE_VERSION_BYTE: u8 = 0u8;
 
 /// Artifacts cached
 pub const ARTIFACTS_CACHING_CODE_VERSION_BYTE: u8 = 1u8;
+
+/// Artifacts are not a part of the deployed bytecode (as for `DEFAULT_CODE_VERSION_BYTE`), but the
+/// storage model computed them when it loaded the code, and keeps them next to it for the rest
+/// of the block. Same layout as for `ARTIFACTS_CACHING_CODE_VERSION_BYTE`, but every frame is
+/// charged as if it computed them, so resources do not depend on who computes the artifacts.
+pub const ARTIFACTS_FROM_CODE_CACHE_CODE_VERSION_BYTE: u8 = 2u8;
 
 /// An internal flag used to indicate that EE is waiting for the result of some preemption from OS (call or create request).
 /// Is public for testing purposes.
@@ -93,7 +97,7 @@ pub struct Interpreter<'a, S: SystemTypes> {
     pub calldata: &'a [u8],
     /// returndata is available from here if it exists
     pub returndata: &'a [u8],
-    /// Heap that belongs to this interpreter, can be resided
+    /// Heap that belongs to this interpreter, can be resized
     pub heap: SliceVec<'a, u8>,
     /// returndata location serves to save range information at various points
     pub returndata_location: Range<usize>,
@@ -109,6 +113,9 @@ pub struct Interpreter<'a, S: SystemTypes> {
     pub is_constructor: bool,
     /// Indicating that EE is waiting for the result of some operation from the OS. `continue_after_preemption` will panic if this is None
     pub pending_os_request: Option<PendingOsRequest<S>>,
+    /// Why the last `run` stopped: stored by the instruction that stopped it, so the loop
+    /// only passes a word around
+    pub exit_code: Option<ExitCode>,
 }
 
 /// Wrapper to provide external access to EVM frame state
@@ -179,16 +186,17 @@ impl<'ee, S: EthereumLikeTypes> EvmFrameInterface<S> for InterpreterExternal<'ee
     fn refund_counter(&self) -> u32 {
         use zk_ee::system::IOSubsystem;
         let refund = self.system.io.get_refund_counter();
-        refund.ergs().0.div_ceil(ERGS_PER_GAS) as u32
+        refund.ergs().as_legacy_gas_ceil() as u32
     }
 }
 
 pub const STACK_SIZE: usize = 1024;
+/// Zero bytes a padded code buffer carries after the code: 32 for the immediate of a
+/// `PUSH32` at the last byte, one for the `STOP` fetched after it (rounded up to whole
+/// words). See `EthereumLikeTypes::CODE_IS_PADDED`.
+pub const CODE_PADDING_BYTES: usize = 40;
 pub const MAX_CODE_SIZE: usize = 0x6000;
 pub const MAX_INITCODE_SIZE: usize = MAX_CODE_SIZE * 2;
-pub const ERGS_PER_GAS: u64 = 256;
-pub const ERGS_PER_GAS_U256: ruint::aliases::U256 =
-    ruint::aliases::U256::from_limbs([ERGS_PER_GAS, 0, 0, 0]);
 pub const BYTECODE_ALIGNMENT: usize = core::mem::size_of::<u64>();
 
 #[derive(Debug)]
@@ -197,6 +205,9 @@ pub struct BytecodePreprocessingData<'a, A: Allocator> {
     /// Either a reference to a part of the decommitted bytecode,
     /// or an owned vec created on deployment.
     pub jumpdest_bitmap: either::Either<BitMap<'a>, BitMapOwned<A>>,
+    /// A zero-padded copy of code that did not come from a padded buffer (init code, code
+    /// without cached artifacts); the frame's code slice points into it
+    pub owned_code: Option<Vec<u8, A>>,
 }
 
 impl<'a, A: Allocator> BytecodePreprocessingData<'a, A> {
@@ -208,7 +219,22 @@ impl<'a, A: Allocator> BytecodePreprocessingData<'a, A> {
         Self {
             original_bytecode_len: 0,
             jumpdest_bitmap: Either::Left(BitMap::empty()),
+            owned_code: None,
         }
+    }
+
+    /// Copies `code` into an owned buffer with `CODE_PADDING_BYTES` zero bytes after it and
+    /// returns the code slice of the copy. The buffer lives in `self` as long as the frame,
+    /// and does not move when `self` does, so the slice stays valid for the frame's life.
+    pub fn take_padded_copy(&mut self, allocator: A, code: &[u8]) -> &'a [u8] {
+        let mut buffer = Vec::with_capacity_in(code.len() + CODE_PADDING_BYTES, allocator);
+        buffer.extend_from_slice(code);
+        buffer.resize(code.len() + CODE_PADDING_BYTES, 0);
+        // SAFETY: the heap allocation of the buffer outlives the frame (it is dropped with
+        // `self`), and it is never reallocated (nothing is pushed to it again)
+        let slice = unsafe { core::slice::from_raw_parts(buffer.as_ptr(), code.len()) };
+        self.owned_code = Some(buffer);
+        slice
     }
 
     ///
@@ -248,6 +274,7 @@ impl<'a, A: Allocator> BytecodePreprocessingData<'a, A> {
         let preprocessing = Self {
             original_bytecode_len: deployed_len,
             jumpdest_bitmap: Either::Left(BitMap::from_raw(bitmap_slice)),
+            owned_code: None,
         };
         Ok((code, preprocessing))
     }
@@ -260,10 +287,21 @@ impl<'a, A: Allocator> BytecodePreprocessingData<'a, A> {
         deployed_code: &[u8],
         resources: &mut R,
     ) -> Result<Self, SystemError> {
+        Self::charge_for_artifacts(deployed_code.len(), resources)?;
+        Ok(Self::create_artifacts_inner(allocator, deployed_code))
+    }
+
+    ///
+    /// Charge of `create_artifacts`
+    ///
+    pub fn charge_for_artifacts<R: Resources>(
+        deployed_code_len: usize,
+        resources: &mut R,
+    ) -> Result<(), SystemError> {
         use crate::native_resource_constants::BYTECODE_PREPROCESSING_BYTE_NATIVE_COST;
         use zk_ee::system::Computational;
         let native_cost = R::Native::from_computational(
-            BYTECODE_PREPROCESSING_BYTE_NATIVE_COST.saturating_mul(deployed_code.len() as u64),
+            BYTECODE_PREPROCESSING_BYTE_NATIVE_COST.saturating_mul(deployed_code_len as u64),
         );
         resources
             .charge(&R::from_native(native_cost))
@@ -275,8 +313,7 @@ impl<'a, A: Allocator> BytecodePreprocessingData<'a, A> {
                     }
                     e @ SystemError::LeafRuntime(RuntimeError::FatalRuntimeError(_)) => e,
                 }
-            })?;
-        Ok(Self::create_artifacts_inner(allocator, deployed_code))
+            })
     }
 
     /// Useful to expose for tests.
@@ -285,12 +322,13 @@ impl<'a, A: Allocator> BytecodePreprocessingData<'a, A> {
         Self {
             original_bytecode_len: deployed_code.len(),
             jumpdest_bitmap: Either::Right(bitmap),
+            owned_code: None,
         }
     }
 
     /// usize words in the underlying bitmap.
     #[inline(always)]
-    fn bitmap_words(&self) -> &[usize] {
+    pub(crate) fn bitmap_words(&self) -> &[usize] {
         match &self.jumpdest_bitmap {
             Either::Left(b) => b.as_words(),
             Either::Right(b) => b.as_words(),
@@ -353,14 +391,6 @@ impl<A: Allocator> BitMapOwned<A> {
     }
 
     /// # Safety
-    /// pos must be within the bounds of the bitmap.
-    pub(crate) unsafe fn set_bit_on_unchecked(&mut self, pos: usize) {
-        let (word_idx, bit_idx) = (pos / usize::BITS as usize, pos % usize::BITS as usize);
-        let dst = unsafe { self.inner.get_unchecked_mut(word_idx) };
-        *dst |= 1usize << bit_idx;
-    }
-
-    /// # Safety
     /// [pos] must be within the bounds of the bitmap.
     pub(crate) unsafe fn get_bit_unchecked(&self, pos: usize) -> bool {
         let (word_idx, bit_idx) = (pos / (usize::BITS as usize), pos % (usize::BITS as usize));
@@ -370,26 +400,45 @@ impl<A: Allocator> BitMapOwned<A> {
 
 /// Analyzes bytecode to build a jump map.
 fn analyze<A: Allocator>(code: &[u8], allocator: A) -> BitMapOwned<A> {
-    use self::opcodes as opcode;
-
-    let code_len = code.len();
-    let mut jumps = BitMapOwned::<A>::allocate_for_bit_capacity(code_len, allocator);
-
-    let mut i = 0;
-    while i < code_len {
-        let op = code[i];
-        if op == opcode::JUMPDEST {
-            // SAFETY: `i` is always < code_len
-            unsafe { jumps.set_bit_on_unchecked(i) };
-            i += 1;
-        } else if (opcode::PUSH1..=opcode::PUSH32).contains(&op) {
-            i += 1 + (op - opcode::PUSH1 + 1) as usize;
-        } else {
-            i += 1;
-        }
-    }
+    let mut jumps = BitMapOwned::<A>::allocate_for_bit_capacity(code.len(), allocator);
+    analyze_into(code, &mut jumps.inner);
 
     jumps
+}
+
+/// Length of the jumpdest artifacts (the bitmap, as bytes) for the code of the given length
+pub const fn artifacts_byte_len(code_len: usize) -> usize {
+    code_len.div_ceil(u64::BITS as usize) * core::mem::size_of::<u64>()
+}
+
+/// Marks valid jump destinations of the `code` in the zeroed `bitmap`, that should be
+/// `artifacts_byte_len(code.len())` bytes long.
+pub fn analyze_into(code: &[u8], bitmap: &mut [usize]) {
+    use self::opcodes as opcode;
+
+    assert!(core::mem::size_of_val(bitmap) >= artifacts_byte_len(code.len()));
+
+    // The loop runs over every opcode of every contract that gets executed, so it walks the code
+    // by a pointer: an iteration is a load, the checks for JUMPDEST and PUSH, and the increment.
+    let start = code.as_ptr();
+    let end = start.wrapping_add(code.len());
+    let mut position = start;
+    while position < end {
+        // SAFETY: `position` is in the bounds of the `code`
+        let op = unsafe { position.read() };
+        if op == opcode::JUMPDEST {
+            let pos = position.addr() - start.addr();
+            let (word_idx, bit_idx) = (pos / usize::BITS as usize, pos % usize::BITS as usize);
+            // SAFETY: the length of the bitmap is checked above
+            unsafe { *bitmap.get_unchecked_mut(word_idx) |= 1usize << bit_idx };
+            position = position.wrapping_add(1);
+        } else if (opcode::PUSH1..=opcode::PUSH32).contains(&op) {
+            // the immediate can go beyond the end of the code
+            position = position.wrapping_add(1 + (op - opcode::PUSH1 + 1) as usize);
+        } else {
+            position = position.wrapping_add(1);
+        }
+    }
 }
 
 ///
@@ -439,9 +488,11 @@ pub type InstructionResult = Result<(), ExitCode>;
 ///
 /// Expected exit reasons from the EVM interpreter.
 ///
+/// Kept small (4 bytes on the proving target, where `EvmSubsystemError` is 3) so that every
+/// `Result<_, ExitCode>` of the instruction helpers is returned in registers.
+///
 #[repr(u8)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-// #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ExitCode {
     //success codes
     Stop = 0x01,
@@ -453,9 +504,18 @@ pub enum ExitCode {
     // EVM-defined error
     EvmError(EvmError),
 
-    // Fatal internal error
+    // Fatal runtime error (out of native resources, out of return memory)
+    FatalRuntime(FatalRuntimeError),
+
+    // Fatal internal error of the interpreter or a subsystem it called
     FatalError(EvmSubsystemError),
 }
+
+#[cfg(target_arch = "riscv32")]
+const _: () = {
+    // the helpers return `Result<&U256, ExitCode>` in two registers
+    assert!(core::mem::size_of::<ExitCode>() <= 4);
+};
 
 impl From<EvmError> for ExitCode {
     fn from(e: EvmError) -> Self {
@@ -463,52 +523,172 @@ impl From<EvmError> for ExitCode {
     }
 }
 
-impl From<SystemError> for ExitCode {
-    fn from(e: SystemError) -> Self {
-        match e {
-            SystemError::LeafRuntime(RuntimeError::OutOfErgs(_)) => {
-                Self::EvmError(EvmError::OutOfGas)
-            }
-            e => Self::FatalError(e.into()),
-        }
-    }
-}
-
-/// TODO this is a workaround. We need to contain ExitCode better inside EVM
-/// interpreter but it requires a bit of untangling.
-impl From<EvmSubsystemError> for ExitCode {
-    fn from(e: EvmSubsystemError) -> Self {
-        if let RootCause::Runtime(RuntimeError::OutOfErgs(_)) = e.root_cause() {
-            Self::EvmError(EvmError::OutOfGas)
-        } else {
-            Self::FatalError(e)
-        }
-    }
-}
-
-impl From<InternalError> for ExitCode {
-    fn from(e: InternalError) -> Self {
+impl<'a, S: EthereumLikeTypes> Interpreter<'a, S> {
+    /// The exit code of a fatal error
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fatal(e: impl Into<EvmSubsystemError>) -> ExitCode {
         ExitCode::FatalError(e.into())
     }
+
+    /// Exit code for an error of a system call made by an instruction
+    #[inline(always)]
+    pub(crate) fn system_error(e: SystemError) -> ExitCode {
+        match e {
+            SystemError::LeafRuntime(RuntimeError::OutOfErgs(_)) => {
+                ExitCode::EvmError(EvmError::OutOfGas)
+            }
+            SystemError::LeafRuntime(RuntimeError::FatalRuntimeError(f)) => {
+                ExitCode::FatalRuntime(f)
+            }
+            SystemError::LeafDefect(e) => Self::fatal(e),
+        }
+    }
+
+    /// Exit code for an error of the EVM subsystem itself (deployment, address derivation)
+    #[inline(always)]
+    pub(crate) fn subsystem_error(e: EvmSubsystemError) -> ExitCode {
+        match e.root_cause() {
+            RootCause::Runtime(RuntimeError::OutOfErgs(_)) => {
+                ExitCode::EvmError(EvmError::OutOfGas)
+            }
+            RootCause::Runtime(RuntimeError::FatalRuntimeError(f)) => {
+                ExitCode::FatalRuntime(f.clone())
+            }
+            _ => Self::fatal(e),
+        }
+    }
 }
 
 ///
-/// Charge native and ergs.
-pub fn charge_native_and_ergs<R: Resources>(
-    resources: &mut R,
-    native: u64,
-    ergs: Ergs,
-) -> Result<(), SystemError> {
-    use zk_ee::system::Computational;
-    let to_charge = R::from_ergs_and_native(ergs, R::Native::from_computational(native));
-    resources.charge(&to_charge)
-}
-
+/// Gas cost for keccak on a given input size.
 ///
-/// Ergs cost for keccak on a given input size.
-///
-pub fn keccak256_ergs_cost(len: usize) -> Ergs {
+pub fn keccak256_gas_cost(len: usize) -> u64 {
     let words = len.div_ceil(32);
-    let gas_cost = SHA3.saturating_add(SHA3WORD.saturating_mul(words as u64));
-    Ergs(gas_cost.saturating_mul(ERGS_PER_GAS))
+    SHA3.saturating_add(SHA3WORD.saturating_mul(words as u64))
+}
+
+#[cfg(test)]
+mod jumpdest_analysis_tests {
+    use super::*;
+
+    /// A plain index-based scan, as a reference for the pointer-walking one.
+    fn analyze_reference(code: &[u8], bitmap: &mut [usize]) {
+        let mut i = 0;
+        while i < code.len() {
+            let op = code[i];
+            if op == opcodes::JUMPDEST {
+                bitmap[i / usize::BITS as usize] |= 1usize << (i % usize::BITS as usize);
+                i += 1;
+            } else if (opcodes::PUSH1..=opcodes::PUSH32).contains(&op) {
+                i += 1 + (op - opcodes::PUSH1 + 1) as usize;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn scan_matches_reference() {
+        // deterministic LCG so the test needs no dependencies
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for case in 0..2000usize {
+            let len = (next() % 300) as usize;
+            let mut buf = alloc::vec![0u8; len + 8];
+            for b in buf.iter_mut() {
+                // bias towards the interesting opcodes and towards plain runs
+                *b = match next() % 8 {
+                    0 => opcodes::JUMPDEST,
+                    1 | 2 => opcodes::PUSH1 + (next() % 32) as u8,
+                    3 => 0x5c + (next() % 4) as u8,
+                    _ => (next() % 0x5b) as u8,
+                };
+            }
+            let offset = case % 5;
+            let code = &buf[offset..offset + len];
+            let words = artifacts_byte_len(code.len()) / core::mem::size_of::<usize>();
+            let mut expected = alloc::vec![0usize; words];
+            let mut actual = alloc::vec![0usize; words];
+            analyze_reference(code, &mut expected);
+            analyze_into(code, &mut actual);
+            assert_eq!(expected, actual, "case {case}, len {len}, offset {offset}");
+        }
+    }
+
+    /// Straightforward analysis by indexes
+    fn reference(code: &[u8]) -> alloc::vec::Vec<bool> {
+        let mut result = alloc::vec![false; code.len()];
+        let mut i = 0;
+        while i < code.len() {
+            let op = code[i];
+            if op == opcodes::JUMPDEST {
+                result[i] = true;
+            }
+            i += 1;
+            if (opcodes::PUSH1..=opcodes::PUSH32).contains(&op) {
+                i += (op - opcodes::PUSH1 + 1) as usize;
+            }
+        }
+        result
+    }
+
+    fn check(code: &[u8]) {
+        let expected = reference(code);
+        let artifacts =
+            BytecodePreprocessingData::create_artifacts_inner(alloc::alloc::Global, code);
+        assert_eq!(artifacts.as_slice().len(), artifacts_byte_len(code.len()));
+        for (i, expected) in expected.iter().enumerate() {
+            assert_eq!(artifacts.is_valid_jumpdest(i), *expected, "position {i}");
+        }
+        assert!(!artifacts.is_valid_jumpdest(code.len()));
+        assert!(!artifacts.is_valid_jumpdest(usize::MAX));
+    }
+
+    #[test]
+    fn jumpdest_in_push_data_and_truncated_push() {
+        let jd = opcodes::JUMPDEST;
+        check(&[]);
+        check(&[jd]);
+        // JUMPDEST inside of the immediate is not a destination, the one after it is
+        check(&[opcodes::PUSH1, jd, jd]);
+        check(&[opcodes::PUSH2, jd, jd, jd, opcodes::PUSH32]);
+        // PUSH with the immediate that goes beyond the end of the code
+        check(&[jd, opcodes::PUSH32, jd, jd]);
+        check(&[opcodes::PUSH32]);
+        // boundaries of the words of the bitmap
+        let mut code = alloc::vec![0u8; 300];
+        for i in [0, 31, 32, 63, 64, 65, 127, 128, 255, 256, 299] {
+            code[i] = jd;
+        }
+        check(&code);
+    }
+
+    #[test]
+    fn pseudo_random_code() {
+        // xorshift, biased to PUSHes and JUMPDESTs
+        let mut state = 0x9E3779B97F4A7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..200 {
+            let len = (next() % 700) as usize;
+            let code: alloc::vec::Vec<u8> = (0..len)
+                .map(|_| match next() % 4 {
+                    0 => opcodes::JUMPDEST,
+                    1 => opcodes::PUSH1 + (next() % 32) as u8,
+                    _ => next() as u8,
+                })
+                .collect();
+            check(&code);
+        }
+    }
 }

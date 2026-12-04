@@ -1,16 +1,10 @@
 use core::mem::MaybeUninit;
 use crypto::{bigint_op_delegation_raw, BigIntOps};
 
-static mut ZERO: MaybeUninit<DelegatedU256> = MaybeUninit::uninit();
-static mut ONE: MaybeUninit<DelegatedU256> = MaybeUninit::uninit();
-
-pub(crate) fn init() {
-    #[allow(static_mut_refs)]
-    unsafe {
-        ZERO.write(DelegatedU256::ZERO);
-        ONE.write(DelegatedU256::ONE);
-    }
-}
+// Immutable statics land in `.rodata`, which the linker places above the ROM bound, so they are
+// valid delegation operands without a runtime initialization
+static ZERO: DelegatedU256 = DelegatedU256::ZERO;
+static ONE: DelegatedU256 = DelegatedU256::ONE;
 
 #[repr(align(32))]
 pub(crate) struct DelegatedU256([u64; 4]);
@@ -42,10 +36,32 @@ impl DelegatedU256 {
     pub(crate) fn zero() -> Self {
         unsafe {
             #[allow(static_mut_refs)]
-            Self::copy_from_ptr(ZERO.as_ptr())
+            Self::copy_from_ptr(core::ptr::addr_of!(ZERO))
         }
     }
 
+    /// The zero digit as a delegation operand (it lives in `.rodata`)
+    pub(crate) fn zero_ptr() -> *const Self {
+        core::ptr::addr_of!(ZERO)
+    }
+
+    /// Writes zero into `dst`
+    ///
+    /// # Safety
+    /// `dst` must be 32 bytes aligned and point to 32 bytes of accessible memory.
+    pub(crate) unsafe fn write_zero_into_ptr(dst: *mut Self) {
+        let _ = bigint_op_delegation_raw(dst.cast(), Self::zero_ptr().cast(), BigIntOps::MemCpy);
+    }
+
+    #[cfg(target_arch = "riscv32")]
+    pub(crate) unsafe fn from_be_bytes_in_place(input: &[u8; 32], place: &mut MaybeUninit<Self>) {
+        unsafe {
+            // `Self` is 32-byte aligned and `place` is disjoint from `input`.
+            u256::byte_order::read_be_into_words::<32>(input.as_ptr(), place.as_mut_ptr().cast());
+        }
+    }
+
+    #[cfg(not(target_arch = "riscv32"))]
     pub(crate) unsafe fn from_be_bytes_in_place(input: &[u8; 32], place: &mut MaybeUninit<Self>) {
         unsafe {
             let ptr = place.as_mut_ptr().cast::<u64>();
@@ -64,10 +80,20 @@ impl DelegatedU256 {
         unsafe { core::mem::transmute(res) }
     }
 
+    #[cfg(not(target_arch = "riscv32"))]
     pub(crate) const fn as_limbs_mut(&mut self) -> &mut [u64; 4] {
         &mut self.0
     }
 
+    #[cfg(target_arch = "riscv32")]
+    pub(crate) fn bytereverse(&mut self) {
+        unsafe {
+            // `Self` is 32-byte aligned and contains eight initialized words.
+            u256::byte_order::bytereverse_words_in_place::<8>(self.0.as_mut_ptr().cast());
+        }
+    }
+
+    #[cfg(not(target_arch = "riscv32"))]
     pub(crate) fn bytereverse(&mut self) {
         let limbs = self.as_limbs_mut();
         unsafe {
@@ -85,7 +111,7 @@ impl DelegatedU256 {
             // equality is non-destructive, so we can cast
             let eq = bigint_op_delegation_raw(
                 (self as *const Self).cast_mut().cast(),
-                ZERO.as_ptr().cast(),
+                core::ptr::addr_of!(ZERO).cast(),
                 BigIntOps::Eq,
             );
 
@@ -99,7 +125,7 @@ impl DelegatedU256 {
             // equality is non-destructive, so we can cast
             let eq = bigint_op_delegation_raw(
                 (self as *const Self).cast_mut().cast(),
-                ONE.as_ptr().cast(),
+                core::ptr::addr_of!(ONE).cast(),
                 BigIntOps::Eq,
             );
 

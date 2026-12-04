@@ -19,7 +19,7 @@ use core::alloc::Allocator;
 use zk_ee::logger_log;
 use zk_ee::memory::stack_trait::StackFactory;
 use zk_ee::oracle::basic_queries::DisconnectOracleQuery;
-use zk_ee::oracle::simple_oracle_query::SimpleOracleQuery;
+use zk_ee::oracle::memory_io::OracleQuery;
 use zk_ee::oracle::IOOracle;
 use zk_ee::system::errors::internal::InternalError;
 use zk_ee::system::Resources;
@@ -103,10 +103,15 @@ where
         io.report_new_preimages(result_keeper);
 
         // These two benefit from filter being applied early, so for now it's kept using internal structure
-        result_keeper.basic_account_diffs(io.storage.account_cache.net_diffs_iter());
-        result_keeper.storage_diffs(io.storage.storage_cache.net_diffs_iter().map(|(k, v)| {
-            let WarmStorageKey { address, key } = k;
-            let value = v.current_value;
+        result_keeper.basic_account_diffs(io.storage.account_net_diffs_iter());
+        result_keeper.storage_diffs(io.storage.storage_net_diffs_iter().map(|(k, v)| {
+            let WarmStorageKey { address, mut key } = k;
+            let mut value = v.current_value;
+            if basic_system::system_implementation::ethereum_storage_model::STORAGE_SLOTS_LE {
+                // the cache holds little-endian; diffs are reported big-endian
+                key.bytereverse();
+                value.bytereverse();
+            }
             (address, key, value)
         }));
 
@@ -146,7 +151,7 @@ where
             &metadata.block_level.computed_header_hash
         );
 
-        <DisconnectOracleQuery as SimpleOracleQuery>::get(&mut io.oracle, &())?;
+        <DisconnectOracleQuery as OracleQuery>::get(&mut io.oracle, ())?;
 
         Ok((io.oracle, metadata.block_level.computed_header_hash, ()))
     }

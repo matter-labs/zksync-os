@@ -28,7 +28,6 @@ use zk_ee::common_structs::{
     L2_TO_L1_LOG_SERIALIZE_SIZE,
 };
 use zk_ee::interface_error;
-use zk_ee::out_of_ergs_error;
 use zk_ee::{
     common_structs::{EventsStorage, LogsStorage},
     system::{
@@ -85,6 +84,8 @@ impl<
     type Resources = R;
     type StateSnapshot = FullIOStateSnapshot<M>;
 
+    const STORAGE_SLOTS_LE: bool = M::STORAGE_SLOTS_LE;
+
     fn storage_read<const TRANSIENT: bool>(
         &mut self,
         ee_type: ExecutionEnvironmentType,
@@ -92,26 +93,71 @@ impl<
         address: &<Self::IOTypes as SystemIOTypesConfig>::Address,
         key: &<Self::IOTypes as SystemIOTypesConfig>::StorageKey,
     ) -> Result<<Self::IOTypes as SystemIOTypesConfig>::StorageValue, SystemError> {
+        let mut result = Bytes32::ZERO;
+        self.storage_read_and_place::<TRANSIENT>(ee_type, resources, address, key, |value| {
+            result = *value
+        })?;
+        Ok(result)
+    }
+
+    fn storage_read_and_place<const TRANSIENT: bool>(
+        &mut self,
+        ee_type: ExecutionEnvironmentType,
+        resources: &mut Self::Resources,
+        address: &<Self::IOTypes as SystemIOTypesConfig>::Address,
+        key: &<Self::IOTypes as SystemIOTypesConfig>::StorageKey,
+        place: impl FnOnce(&<Self::IOTypes as SystemIOTypesConfig>::StorageValue),
+    ) -> Result<(), SystemError> {
+        if M::STORAGE_SLOTS_LE {
+            // big-endian in and out, little-endian inside
+            let mut key = *key;
+            key.bytereverse();
+            self.storage_read_raw_and_place::<TRANSIENT>(
+                ee_type,
+                resources,
+                address,
+                &key,
+                |value| {
+                    let mut value = *value;
+                    value.bytereverse();
+                    place(&value)
+                },
+            )
+        } else {
+            self.storage_read_raw_and_place::<TRANSIENT>(ee_type, resources, address, key, place)
+        }
+    }
+
+    fn storage_read_raw_and_place<const TRANSIENT: bool>(
+        &mut self,
+        ee_type: ExecutionEnvironmentType,
+        resources: &mut Self::Resources,
+        address: &<Self::IOTypes as SystemIOTypesConfig>::Address,
+        key: &<Self::IOTypes as SystemIOTypesConfig>::StorageKey,
+        place: impl FnOnce(&<Self::IOTypes as SystemIOTypesConfig>::StorageValue),
+    ) -> Result<(), SystemError> {
         if TRANSIENT {
-            let ergs = match ee_type {
-                ExecutionEnvironmentType::NoEE => Ergs::empty(),
-                ExecutionEnvironmentType::EVM => Ergs(TLOAD * ERGS_PER_GAS),
+            let gas = match ee_type {
+                ExecutionEnvironmentType::NoEE => 0,
+                ExecutionEnvironmentType::EVM => TLOAD,
             };
-            let native = R::Native::from_computational(WARM_TSTORAGE_READ_NATIVE_COST);
-            resources.charge(&R::from_ergs_and_native(ergs, native))?;
+            resources.charge_legacy_gas_and_native(gas, WARM_TSTORAGE_READ_NATIVE_COST)?;
 
             let key = WarmStorageKey {
                 address: *address,
                 key: *key,
             };
 
-            let mut result = Bytes32::ZERO;
-            self.transient_storage.apply_read(&key, &mut result)?;
-
-            Ok(result)
+            self.transient_storage.apply_read_with(&key, place)
         } else {
-            self.storage
-                .storage_read(ee_type, resources, address, key, &mut self.oracle)
+            self.storage.storage_read_and_place(
+                ee_type,
+                resources,
+                address,
+                key,
+                &mut self.oracle,
+                place,
+            )
         }
     }
 
@@ -123,13 +169,31 @@ impl<
         key: &<Self::IOTypes as SystemIOTypesConfig>::StorageKey,
         value_to_write: &<Self::IOTypes as SystemIOTypesConfig>::StorageValue,
     ) -> Result<(), SystemError> {
+        if M::STORAGE_SLOTS_LE {
+            let mut key = *key;
+            key.bytereverse();
+            let mut value = *value_to_write;
+            value.bytereverse();
+            self.storage_write_raw::<TRANSIENT>(ee_type, resources, address, &key, &value)
+        } else {
+            self.storage_write_raw::<TRANSIENT>(ee_type, resources, address, key, value_to_write)
+        }
+    }
+
+    fn storage_write_raw<const TRANSIENT: bool>(
+        &mut self,
+        ee_type: ExecutionEnvironmentType,
+        resources: &mut Self::Resources,
+        address: &<Self::IOTypes as SystemIOTypesConfig>::Address,
+        key: &<Self::IOTypes as SystemIOTypesConfig>::StorageKey,
+        value_to_write: &<Self::IOTypes as SystemIOTypesConfig>::StorageValue,
+    ) -> Result<(), SystemError> {
         if TRANSIENT {
-            let ergs = match ee_type {
-                ExecutionEnvironmentType::NoEE => Ergs::empty(),
-                ExecutionEnvironmentType::EVM => Ergs(TSTORE * ERGS_PER_GAS),
+            let gas = match ee_type {
+                ExecutionEnvironmentType::NoEE => 0,
+                ExecutionEnvironmentType::EVM => TSTORE,
             };
-            let native = R::Native::from_computational(WARM_TSTORAGE_WRITE_NATIVE_COST);
-            resources.charge(&R::from_ergs_and_native(ergs, native))?;
+            resources.charge_legacy_gas_and_native(gas, WARM_TSTORAGE_WRITE_NATIVE_COST)?;
 
             let key = WarmStorageKey {
                 address: *address,
@@ -163,15 +227,13 @@ impl<
         data: &[u8],
     ) -> Result<(), SystemError> {
         // Charge resources
-        let ergs = match ee_type {
-            ExecutionEnvironmentType::NoEE => Ergs::empty(),
+        let gas = match ee_type {
+            ExecutionEnvironmentType::NoEE => 0,
             ExecutionEnvironmentType::EVM => {
                 let static_cost = LOG;
                 let topic_cost = LOGTOPIC * (topics.len() as u64);
                 let len_cost = (data.len() as u64) * LOGDATA;
-                let cost = static_cost + topic_cost + len_cost;
-                let ergs = cost.checked_mul(ERGS_PER_GAS).ok_or(out_of_ergs_error!())?;
-                Ergs(ergs)
+                static_cost + topic_cost + len_cost
             }
         };
         // This log is also hashed into the block's receipt-root leaf (a blake2s
@@ -186,13 +248,11 @@ impl<
         let receipt_hash_native = receipt_rlp_len_upper_bound
             .div_ceil(crate::cost_constants::BLAKE2S_CHUNK_SIZE as u64)
             .saturating_mul(crate::cost_constants::BLAKE2S_ROUND_NATIVE_COST);
-        let native = R::Native::from_computational(
-            EVENT_STORAGE_BASE_NATIVE_COST
-                + EVENT_TOPIC_NATIVE_COST * (topics.len() as u64)
-                + EVENT_DATA_PER_BYTE_COST * (data.len() as u64)
-                + receipt_hash_native,
-        );
-        resources.charge(&R::from_ergs_and_native(ergs, native))?;
+        let native = EVENT_STORAGE_BASE_NATIVE_COST
+            + EVENT_TOPIC_NATIVE_COST * (topics.len() as u64)
+            + EVENT_DATA_PER_BYTE_COST * (data.len() as u64)
+            + receipt_hash_native;
+        resources.charge_legacy_gas_and_native(gas, native)?;
 
         let data = UsizeAlignedByteBox::from_slice_in(data, self.allocator.clone());
         self.events_storage
@@ -237,7 +297,7 @@ impl<
         // must not charge ergs — EVM gas accounting is the caller's responsibility
         // (the L1Messenger system contract charges it before invoking the hook).
         use crypto::MiniDigest;
-        let data_hash = Bytes32::from_array(crypto::sha3::Keccak256::digest(data));
+        let data_hash = Bytes32::from_array(*crypto::sha3::Keccak256::digest(data));
         let data = UsizeAlignedByteBox::from_slice_in(data, self.allocator.clone());
         self.logs_storage
             .push_message(self.tx_number, address, data, data_hash)?;
@@ -604,8 +664,15 @@ impl<
         address: &<Self::IOTypes as SystemIOTypesConfig>::Address,
         key: &<Self::IOTypes as SystemIOTypesConfig>::StorageKey,
     ) -> Result<(), SystemError> {
-        self.storage
-            .storage_touch(ee_type, resources, address, key, &mut self.oracle)
+        if M::STORAGE_SLOTS_LE {
+            let mut key = *key;
+            key.bytereverse();
+            self.storage
+                .storage_touch(ee_type, resources, address, &key, &mut self.oracle)
+        } else {
+            self.storage
+                .storage_touch(ee_type, resources, address, key, &mut self.oracle)
+        }
     }
 
     fn touch_account(

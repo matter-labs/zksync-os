@@ -44,7 +44,7 @@ use forward_system::system::system_types::ethereum::{
 use forward_system::system::system_types::ForwardRunningSystem;
 use log::warn;
 use log::{debug, info, trace};
-use oracle_provider::{ReadWitnessSource, ZkEENonDeterminismSource};
+use oracle_provider::{ReadWitnessSource, RunMode, ZkEENonDeterminismSource};
 use ruint::aliases::{B160, B256, U256};
 use std::alloc::Global;
 use std::collections::HashMap;
@@ -83,7 +83,7 @@ pub trait TestingOracleFactory<const RANDOMIZED_TREE: bool> {
         proof_data: Option<ProofData<FlatStorageCommitment<TREE_HEIGHT>>>,
         da_commitment_scheme: Option<DACommitmentScheme>,
         add_uart: bool,
-        use_native_callable_oracles: bool,
+        mode: RunMode,
     ) -> ZkEENonDeterminismSource;
 
     #[allow(clippy::too_many_arguments)]
@@ -99,7 +99,7 @@ pub trait TestingOracleFactory<const RANDOMIZED_TREE: bool> {
         proof_data: Option<ProofData<FlatStorageCommitment<TREE_HEIGHT>>>,
         da_commitment_scheme: Option<DACommitmentScheme>,
         add_uart: bool,
-        use_native_callable_oracles: bool,
+        mode: RunMode,
     ) -> ZkEENonDeterminismSource;
 }
 
@@ -122,7 +122,7 @@ impl<const RANDOMIZED_TREE: bool> TestingOracleFactory<RANDOMIZED_TREE>
         proof_data: Option<ProofData<FlatStorageCommitment<TREE_HEIGHT>>>,
         da_commitment_scheme: Option<DACommitmentScheme>,
         add_uart: bool,
-        use_native_callable_oracles: bool,
+        mode: RunMode,
     ) -> ZkEENonDeterminismSource {
         forward_system::run::make_oracle_for_proofs_and_dumps_with_chain_config(
             chain_config,
@@ -135,7 +135,7 @@ impl<const RANDOMIZED_TREE: bool> TestingOracleFactory<RANDOMIZED_TREE>
             proof_data,
             da_commitment_scheme,
             add_uart,
-            use_native_callable_oracles,
+            mode,
         )
     }
 
@@ -151,7 +151,7 @@ impl<const RANDOMIZED_TREE: bool> TestingOracleFactory<RANDOMIZED_TREE>
         proof_data: Option<ProofData<FlatStorageCommitment<TREE_HEIGHT>>>,
         da_commitment_scheme: Option<DACommitmentScheme>,
         add_uart: bool,
-        use_native_callable_oracles: bool,
+        mode: RunMode,
     ) -> ZkEENonDeterminismSource {
         forward_system::run::make_oracle_for_proofs_and_dumps_with_chain_config(
             chain_config,
@@ -164,7 +164,7 @@ impl<const RANDOMIZED_TREE: bool> TestingOracleFactory<RANDOMIZED_TREE>
             proof_data,
             da_commitment_scheme,
             add_uart,
-            use_native_callable_oracles,
+            mode,
         )
     }
 }
@@ -1181,7 +1181,7 @@ impl<const RANDOMIZED_TREE: bool> Chain<RANDOMIZED_TREE> {
             Some(proof_data),
             Some(da_commitment_scheme),
             true,
-            false,
+            RunMode::NativeRunOnly,
         );
 
         // forward run
@@ -1261,7 +1261,7 @@ impl<const RANDOMIZED_TREE: bool> Chain<RANDOMIZED_TREE> {
                 Some(proof_data),
                 Some(da_commitment_scheme),
                 false,
-                true,
+                RunMode::NativeRunSavingForRiscV,
             );
             let copy_source = ReadWitnessSource::new(prover_input_oracle);
             let mut tracer = NopTracer::default();
@@ -1498,32 +1498,14 @@ impl<const RANDOMIZED_TREE: bool> Chain<RANDOMIZED_TREE> {
         })
     }
 
+    /// The oracle of an Ethereum block for the run `mode`: a native run (that may record the prover
+    /// input), or a run of the RISC-V guest in the simulator.
     pub fn make_eth_block_oracle(
         transactions: Vec<EncodedTx>,
         witness: alloy_rpc_types_debug::ExecutionWitness,
         block_header: Header,
         withdrawals: Vec<u8>,
-    ) -> ZkEENonDeterminismSource {
-        Self::make_eth_block_oracle_inner(transactions, witness, block_header, withdrawals, false)
-    }
-
-    /// Build an oracle for the prover-input recording pass.
-    /// Uses native callable oracles that don't require RamPeek (guest memory access).
-    fn make_eth_block_oracle_for_prover_input(
-        transactions: Vec<EncodedTx>,
-        witness: alloy_rpc_types_debug::ExecutionWitness,
-        block_header: Header,
-        withdrawals: Vec<u8>,
-    ) -> ZkEENonDeterminismSource {
-        Self::make_eth_block_oracle_inner(transactions, witness, block_header, withdrawals, true)
-    }
-
-    fn make_eth_block_oracle_inner(
-        transactions: Vec<EncodedTx>,
-        witness: alloy_rpc_types_debug::ExecutionWitness,
-        block_header: Header,
-        withdrawals: Vec<u8>,
-        use_native_callable_oracles: bool,
+        mode: RunMode,
     ) -> ZkEENonDeterminismSource {
         use crypto::MiniDigest;
         use std::collections::BTreeMap;
@@ -1560,19 +1542,19 @@ impl<const RANDOMIZED_TREE: bool> Chain<RANDOMIZED_TREE> {
         for el in witness.state.iter() {
             hasher.update(el);
             let hash = hasher.finalize_reset();
-            oracle.insert(Bytes32::from_array(hash), el.to_vec());
+            oracle.insert(Bytes32::from_array(*hash), el.to_vec());
             preimage_source
                 .inner
-                .insert(Bytes32::from_array(hash), el.to_vec());
+                .insert(Bytes32::from_array(*hash), el.to_vec());
         }
 
         for el in witness.codes.iter() {
             hasher.update(el);
             let hash = hasher.finalize_reset();
-            oracle.insert(Bytes32::from_array(hash), el.to_vec());
+            oracle.insert(Bytes32::from_array(*hash), el.to_vec());
             preimage_source
                 .inner
-                .insert(Bytes32::from_array(hash), el.to_vec());
+                .insert(Bytes32::from_array(*hash), el.to_vec());
         }
 
         // we will do some really bad heuristics here
@@ -1644,7 +1626,7 @@ impl<const RANDOMIZED_TREE: bool> Chain<RANDOMIZED_TREE> {
             parent_headers_encodings_list: headers_encodings,
         };
 
-        let mut oracle = ZkEENonDeterminismSource::default();
+        let mut oracle = ZkEENonDeterminismSource::new(mode);
         oracle.add_external_processor(chain_config_responder);
         oracle.add_external_processor(target_header_responder.clone());
         oracle.add_external_processor(tx_data_responder.clone());
@@ -1653,10 +1635,9 @@ impl<const RANDOMIZED_TREE: bool> Chain<RANDOMIZED_TREE> {
         oracle.add_external_processor(initial_values_responder.clone());
         oracle.add_external_processor(cl_responder.clone());
         oracle.add_external_processor(da_commitment_scheme_responder);
-        if use_native_callable_oracles {
-            // Native callable oracles compute results on the host without reading
-            // guest memory (RamPeek). Required for prover-input recording where
-            // there is no guest memory to read.
+        if mode.produces_native_run_responses() {
+            // the callable oracles set up for a querier in this process (the old-protocol blob
+            // commitment differs, and reads no guest memory)
             oracle.add_external_processor(
                 callable_oracles::blob_kzg_commitment::NativeBlobCommitmentAndProofQuery,
             );
@@ -1672,6 +1653,53 @@ impl<const RANDOMIZED_TREE: bool> Chain<RANDOMIZED_TREE> {
         oracle.add_external_processor(UARTPrintResponder);
 
         oracle
+    }
+
+    /// Record the non-determinism words the `eth_stf` RISC-V binary reads for
+    /// this block: the prover input that `airbender_host::Prover::prove`
+    /// consumes. Runs the block natively once with the Ethereum proving
+    /// system types (no forward-run comparison and no transpiler run), and
+    /// returns the result keeper of that run alongside the words.
+    pub fn record_eth_block_prover_input(
+        transactions: Vec<EncodedTx>,
+        witness: alloy_rpc_types_debug::ExecutionWitness,
+        block_header: Header,
+        withdrawals: Vec<u8>,
+    ) -> (
+        Vec<u32>,
+        ForwardRunningResultKeeper<NoopTxCallback, PectraForkHeader>,
+    ) {
+        use basic_bootloader::bootloader::config::BasicBootloaderForwardETHLikeConfig;
+
+        let prover_input_oracle = Self::make_eth_block_oracle(
+            transactions,
+            witness,
+            block_header,
+            withdrawals,
+            RunMode::NativeRunSavingForRiscV,
+        );
+        let mut copy_source = ReadWitnessSource::new(prover_input_oracle);
+        let chain_config =
+            ChainConfig::read_from_oracle(&mut copy_source).expect("must read chain config");
+        let mut pi_result_keeper: ForwardRunningResultKeeper<_, PectraForkHeader> =
+            ForwardRunningResultKeeper::new(NoopTxCallback);
+        let mut pi_tracer = NopTracer::default();
+        let mut pi_validator = NopTxValidator;
+        let (returned_oracle, _, _) = BasicBootloader::<
+            EthereumStorageSystemTypesWithPostOps<_>,
+            EthereumTransactionFlow<EthereumStorageSystemTypesWithPostOps<_>>,
+        >::run_prepared::<BasicBootloaderForwardETHLikeConfig>(
+            copy_source,
+            &mut (),
+            &mut pi_result_keeper,
+            &mut pi_tracer,
+            &mut pi_validator,
+            chain_config,
+        )
+        .expect("prover-input forward run must succeed");
+
+        let prover_input_words: Vec<u32> = returned_oracle.get_read_items().borrow().clone();
+        (prover_input_words, pi_result_keeper)
     }
 
     pub fn run_eth_block(
@@ -1690,6 +1718,43 @@ impl<const RANDOMIZED_TREE: bool> Chain<RANDOMIZED_TREE> {
             false,
         );
         result_keeper.unwrap()
+    }
+
+    /// Forward-only run of an Ethereum block with a custom tracer (no prover
+    /// input recording and no RISC-V simulation).
+    pub fn run_eth_block_forward_with_tracer(
+        transactions: Vec<EncodedTx>,
+        witness: alloy_rpc_types_debug::ExecutionWitness,
+        block_header: Header,
+        withdrawals: Vec<u8>,
+        tracer: &mut impl Tracer<EthereumStorageSystemTypes<ZkEENonDeterminismSource>>,
+    ) -> ForwardRunningResultKeeper<NoopTxCallback, PectraForkHeader> {
+        use basic_bootloader::bootloader::config::BasicBootloaderForwardETHLikeConfig;
+        use forward_system::run::result_keeper::ForwardRunningResultKeeper;
+
+        let oracle = Self::make_eth_block_oracle(
+            transactions,
+            witness,
+            block_header,
+            withdrawals,
+            RunMode::NativeRunOnly,
+        );
+        let mut result_keeper = ForwardRunningResultKeeper::new(NoopTxCallback);
+        let mut nop_validator = NopTxValidator;
+
+        BasicBootloader::<
+            EthereumStorageSystemTypes<_>,
+            EthereumTransactionFlow<EthereumStorageSystemTypes<_>>,
+        >::run_prepared::<BasicBootloaderForwardETHLikeConfig>(
+            oracle,
+            &mut (),
+            &mut result_keeper,
+            tracer,
+            &mut nop_validator,
+            ChainConfig::default(),
+        )
+        .expect("must succeed");
+        result_keeper
     }
 
     #[allow(clippy::too_many_arguments, unused_variables)]
@@ -1713,6 +1778,7 @@ impl<const RANDOMIZED_TREE: bool> Chain<RANDOMIZED_TREE> {
             witness.clone(),
             block_header.clone(),
             withdrawals.clone(),
+            RunMode::NativeRunOnly,
         );
 
         // Forward run:
@@ -1738,38 +1804,17 @@ impl<const RANDOMIZED_TREE: bool> Chain<RANDOMIZED_TREE> {
             // Record non-determinism input words by re-running with the Ethereum
             // proving system types (EthereumStorageSystemTypesWithPostOps uses
             // Ethereum MPT storage, matching the eth_stf RISC-V binary).
-            let prover_input_oracle = Self::make_eth_block_oracle_for_prover_input(
+            let (prover_input_words, pi_result_keeper) = Self::record_eth_block_prover_input(
                 transactions,
                 witness,
                 block_header,
                 withdrawals,
             );
-            let mut copy_source = ReadWitnessSource::new(prover_input_oracle);
-            let chain_config =
-                ChainConfig::read_from_oracle(&mut copy_source).expect("must read chain config");
-            let mut pi_result_keeper: ForwardRunningResultKeeper<_, PectraForkHeader> =
-                ForwardRunningResultKeeper::new(NoopTxCallback);
-            let mut pi_tracer = NopTracer::default();
-            let mut pi_validator = NopTxValidator;
-            let (returned_oracle, _, _) = BasicBootloader::<
-                EthereumStorageSystemTypesWithPostOps<_>,
-                EthereumTransactionFlow<EthereumStorageSystemTypesWithPostOps<_>>,
-            >::run_prepared::<BasicBootloaderForwardETHLikeConfig>(
-                copy_source,
-                &mut (),
-                &mut pi_result_keeper,
-                &mut pi_tracer,
-                &mut pi_validator,
-                chain_config,
-            )
-            .expect("prover-input forward run must succeed");
 
             assert_eq!(
                 result_keeper.storage_writes, pi_result_keeper.storage_writes,
                 "storage writes mismatch between forward and prover-input runs"
             );
-
-            let prover_input_words: Vec<u32> = returned_oracle.get_read_items().borrow().clone();
 
             // RISC-V simulation using pre-recorded input
             let dist_dir = get_zksync_os_dist_dir(&app);

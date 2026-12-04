@@ -9,7 +9,7 @@ pub struct EthereumStorageSystemTypes<O>(O);
 
 impl<O: IOOracle> SystemTypes for EthereumStorageSystemTypes<O> {
     type IOTypes = EthereumIOTypesConfig;
-    type Resources = BaseResources<Native>;
+    type Resources = GasOnlyResources;
     type IO = FullIO<
         Self::Allocator,
         Self::Resources,
@@ -34,7 +34,10 @@ impl<O: IOOracle> SystemTypes for EthereumStorageSystemTypes<O> {
     type Metadata = EthereumBlockMetadata;
 }
 
-impl<O: IOOracle> EthereumLikeTypes for EthereumStorageSystemTypes<O> {}
+impl<O: IOOracle> EthereumLikeTypes for EthereumStorageSystemTypes<O> {
+    // the Ethereum preimage cache pads every code buffer
+    const CODE_IS_PADDED: bool = true;
+}
 
 impl<O: IOOracle> BasicSTF for EthereumStorageSystemTypes<O> {
     type BlockDataKeeper = EthereumBasicTransactionDataKeeper<Global, Global>;
@@ -53,7 +56,7 @@ pub struct EthereumStorageSystemTypesWithPostOps<O>(O);
 
 impl<O: IOOracle> SystemTypes for EthereumStorageSystemTypesWithPostOps<O> {
     type IOTypes = EthereumIOTypesConfig;
-    type Resources = BaseResources<Native>;
+    type Resources = GasOnlyResources;
     type IO = FullIO<
         Self::Allocator,
         Self::Resources,
@@ -80,7 +83,9 @@ impl<O: IOOracle> SystemTypes for EthereumStorageSystemTypesWithPostOps<O> {
     type Metadata = EthereumBlockMetadata;
 }
 
-impl<O: IOOracle> EthereumLikeTypes for EthereumStorageSystemTypesWithPostOps<O> {}
+impl<O: IOOracle> EthereumLikeTypes for EthereumStorageSystemTypesWithPostOps<O> {
+    const CODE_IS_PADDED: bool = true;
+}
 
 impl<O: IOOracle> BasicSTF for EthereumStorageSystemTypesWithPostOps<O> {
     type BlockDataKeeper = EthereumBasicTransactionDataKeeper<Global, Global>;

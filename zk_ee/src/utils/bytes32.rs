@@ -11,10 +11,29 @@ pub const BYTES32_USIZE_SIZE: usize = 8;
 pub const BYTES32_USIZE_SIZE: usize = 4;
 
 #[repr(align(8))]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+// the manual `PartialEq` below is word-wise equality, the same relation the derived `Hash` is
+// consistent with
+#[allow(clippy::derived_hash_with_manual_eq)]
 pub struct Bytes32 {
     inner: [usize; BYTES32_USIZE_SIZE],
+}
+
+impl PartialEq for Bytes32 {
+    /// Word-wise, branch-free compare. The derived version compares the words as a
+    /// slice, which lowers to a `memcmp` call: on the proving target that is a call
+    /// plus a byte loop for every storage value or hash compare.
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        let mut diff = 0usize;
+        let mut i = 0;
+        while i < BYTES32_USIZE_SIZE {
+            diff |= self.inner[i] ^ other.inner[i];
+            i += 1;
+        }
+        diff == 0
+    }
 }
 
 const _: () = const {
@@ -28,8 +47,11 @@ const _: () = const {
 // generic byte-by-byte `memcmp` — a hot path through `find_key_index` on
 // BTreeMap lookups. We replace it with a word-by-word equality scan over the
 // storage `usize`s (`cmp_word_chunked` below); on the first differing word
-// we resolve byte-lex order by walking the bytes of just that word — cheaper
-// than `swap_bytes()` on RV32 without the Zbb extension.
+// we resolve byte-lex order by walking the bytes of just that word. The walk
+// is cheaper than `swap_bytes()`, which LLVM lowers to a shift-and-mask
+// sequence because Zbb is not enabled for the target. Airbender does execute
+// Zbb `rev8`, available as `u256::byte_order::bswap32`, so comparing the two
+// `bswap32`-reversed words is likely cheaper still; this code does not do so yet.
 //
 // On the host (forward mode), libc's `memcmp` is already SIMD-vectorized
 // (SSE2/AVX/NEON), so the byte path beats a word loop in pure Rust. The
@@ -208,6 +230,11 @@ impl Bytes32 {
         &mut self.inner
     }
 
+    /// The machine words of the value, in memory order
+    pub fn as_usize_array_ref(&self) -> &[usize; BYTES32_USIZE_SIZE] {
+        &self.inner
+    }
+
     #[cfg(target_pointer_width = "32")]
     fn as_u32_array_ref(&self) -> &[u32; 8] {
         unsafe { &*(&self.inner as *const usize).cast::<[u32; 8]>() }
@@ -238,7 +265,20 @@ impl Bytes32 {
         unsafe { &mut *(&mut self.inner as *mut usize).cast::<[u8; 32]>() }
     }
 
+    /// Reverses all 32 bytes in place. RISC-V reverses aligned words with
+    /// `rev8`; other targets retain their machine-word reversal paths.
     pub fn bytereverse(&mut self) {
+        #[cfg(target_arch = "riscv32")]
+        {
+            // `inner` is exactly the eight 4-byte words reversed below.
+            const { assert!(BYTES32_USIZE_SIZE == 8) };
+            // SAFETY: `inner` is initialized, writable, and at least 4-aligned.
+            unsafe {
+                u256::byte_order::bytereverse_words_in_place::<8>(self.inner.as_mut_ptr().cast());
+            }
+        }
+
+        #[cfg(not(target_arch = "riscv32"))]
         cfg_if::cfg_if!(
             if #[cfg(target_endian = "big")] {
                 compile_error!("unsupported architecture: big endian arch is not supported")
@@ -320,6 +360,14 @@ impl From<B160> for Bytes32 {
     }
 }
 
+impl From<crypto::Bytes32> for Bytes32 {
+    #[inline(always)]
+    fn from(value: crypto::Bytes32) -> Self {
+        // both are word aligned: copied by words
+        unsafe { core::mem::transmute(value) }
+    }
+}
+
 impl From<[u8; 32]> for Bytes32 {
     fn from(value: [u8; 32]) -> Self {
         Self::from_array(value)
@@ -397,6 +445,18 @@ mod cmp_tests {
 
     fn reference_cmp(a: &Bytes32, b: &Bytes32) -> Ordering {
         a.as_u8_array_ref().cmp(b.as_u8_array_ref())
+    }
+
+    #[test]
+    fn bytereverse_matches_byte_reversal_and_round_trips() {
+        let original = core::array::from_fn::<_, 32, _>(|i| (i * 37 + 11) as u8);
+        let mut value = Bytes32::from_array(original);
+        value.bytereverse();
+        let mut reversed = original;
+        reversed.reverse();
+        assert_eq!(value.as_u8_array_ref(), &reversed);
+        value.bytereverse();
+        assert_eq!(value.as_u8_array_ref(), &original);
     }
 
     #[test]

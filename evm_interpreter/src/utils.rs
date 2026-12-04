@@ -4,6 +4,15 @@ use crate::*;
 use ruint::aliases::B160;
 use zk_ee::{system::EthereumLikeTypes, utils::exact_size_chain::ExactSizeChain};
 
+/// A `Bytes32` being filled, as the 32 bytes the conversions write into.
+#[inline(always)]
+pub(crate) fn bytes32_as_mut_array(
+    bytes: &mut core::mem::MaybeUninit<zk_ee::utils::Bytes32>,
+) -> &mut [u8; 32] {
+    // SAFETY: `Bytes32` is 32 plain bytes
+    unsafe { &mut *bytes.as_mut_ptr().cast::<[u8; 32]>() }
+}
+
 pub fn bytereverse_u256(value: &mut U256) {
     value.bytereverse();
 }
@@ -21,7 +30,13 @@ pub fn evm_bytecode_hash(bytecode: &[u8]) -> [u8; 32] {
 impl<S: EthereumLikeTypes> Interpreter<'_, S> {
     #[inline]
     pub(crate) fn cast_to_usize(src: &U256, error_to_set: ExitCode) -> Result<usize, ExitCode> {
-        src.try_to_usize().ok_or(error_to_set)
+        // Narrowing through `u32` keeps the 64-bit forward host and the 32-bit proving
+        // target accepting the same operands, and on the proving target the bound check
+        // is one precompile subtraction instead of testing seven words.
+        match src.try_to_u32() {
+            Some(value) => Ok(value as usize),
+            None => Err(error_to_set),
+        }
     }
 
     /// Casts a 256-bit value to `u64`.

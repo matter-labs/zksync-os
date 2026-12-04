@@ -14,54 +14,60 @@ use super::*;
 
 impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
     pub fn balance(&mut self, system: &mut System<S>) -> InstructionResult {
-        self.gas.spend_gas_and_native(0, BALANCE_NATIVE_COST)?;
+        self.gas.spend_step_gas_and_native(0, BALANCE_NATIVE_COST)?;
         let stack_top = self.stack.top_mut()?;
         let address = stack_top.to_b160();
-        let value = system.io.get_nominal_token_balance(
-            THIS_EE_TYPE,
-            self.gas.resources_mut(),
-            &address,
-        )?;
+        let value = system
+            .io
+            .get_nominal_token_balance(THIS_EE_TYPE, self.gas.resources_mut(), &address)
+            .map_err(|e| Self::system_error(e))?;
         // value is NominalTokenValue = ruint::aliases::U256, convert to u256::U256
         *stack_top = U256::from(value);
         Ok(())
     }
 
     pub fn selfbalance(&mut self, system: &mut System<S>) -> InstructionResult {
-        self.gas.spend_gas_and_native(0, SELFBALANCE_NATIVE_COST)?;
-        let value =
-            system
-                .io
-                .get_selfbalance(THIS_EE_TYPE, self.gas.resources_mut(), &self.address)?;
+        self.gas
+            .spend_step_gas_and_native(0, SELFBALANCE_NATIVE_COST)?;
+        let value = system
+            .io
+            .get_selfbalance(THIS_EE_TYPE, self.gas.resources_mut(), &self.address)
+            .map_err(|e| Self::system_error(e))?;
         // value is NominalTokenValue = ruint::aliases::U256, convert to u256::U256
         let value = U256::from(value);
         self.stack.push(&value)
     }
 
     pub fn extcodesize(&mut self, system: &mut System<S>) -> InstructionResult {
-        self.gas.spend_gas_and_native(0, EXTCODESIZE_NATIVE_COST)?;
+        self.gas
+            .spend_step_gas_and_native(0, EXTCODESIZE_NATIVE_COST)?;
         let stack_top = self.stack.top_mut()?;
         let address = stack_top.to_b160();
-        let value = system.io.get_observable_bytecode_size(
-            THIS_EE_TYPE,
-            self.gas.resources_mut(),
-            &address,
-        )?;
+        let value = system
+            .io
+            .get_observable_bytecode_size(THIS_EE_TYPE, self.gas.resources_mut(), &address)
+            .map_err(|e| Self::system_error(e))?;
         *stack_top = U256::from(value as u64);
         Ok(())
     }
 
     pub fn extcodehash(&mut self, system: &mut System<S>) -> InstructionResult {
-        self.gas.spend_gas_and_native(0, EXTCODEHASH_NATIVE_COST)?;
+        self.gas
+            .spend_step_gas_and_native(0, EXTCODEHASH_NATIVE_COST)?;
         let stack_top = self.stack.top_mut()?;
         let address = stack_top.to_b160();
-        let value = system.io.get_observable_bytecode_hash(
-            THIS_EE_TYPE,
-            self.gas.resources_mut(),
-            &address,
-        )?;
+        let value = system
+            .io
+            .get_observable_bytecode_hash(THIS_EE_TYPE, self.gas.resources_mut(), &address)
+            .map_err(|e| Self::system_error(e))?;
 
-        *stack_top = U256::from_be_bytes(value.as_u8_array_ref());
+        // SAFETY: `stack_top` is a slot of the stack
+        unsafe {
+            U256::write_be_bytes_into_slot(
+                (value.as_u8_array_ref()).as_ptr(),
+                stack_top as *mut U256,
+            )
+        };
         Ok(())
     }
 
@@ -75,10 +81,10 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
         // resize memory to account for the destination memory required
         Self::resize_heap_implementation(&mut self.heap, &mut self.gas, memory_offset, len)?;
 
-        let bytecode =
-            system
-                .io
-                .get_observable_bytecode(THIS_EE_TYPE, self.gas.resources_mut(), &address)?;
+        let bytecode = system
+            .io
+            .get_observable_bytecode(THIS_EE_TYPE, self.gas.resources_mut(), &address)
+            .map_err(|e| Self::system_error(e))?;
 
         // now follow logic of calldatacopy
         let source = &source_offset
@@ -89,7 +95,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
         // Charge for copy cost
         let (gas_cost, native_cost) = gas_utils::copy_cost(len as u64)?;
         self.gas
-            .spend_gas_and_native(gas_cost, native_cost + EXTCODECOPY_NATIVE_COST)?;
+            .spend_step_gas_and_native(gas_cost, native_cost + EXTCODECOPY_NATIVE_COST)?;
 
         copy_and_zeropad_nonoverlapping(source, &mut self.heap[memory_offset..memory_offset + len]);
 
@@ -110,21 +116,54 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
         system: &mut System<S>,
         tracer: &mut impl Tracer<S>,
     ) -> InstructionResult {
-        self.gas.spend_gas_and_native(0, SLOAD_NATIVE_COST)?;
+        self.gas.spend_step_gas_and_native(0, SLOAD_NATIVE_COST)?;
         let stack_head = self.stack.top_mut()?;
-        let mut key_buf = [0u8; 32];
-        stack_head.write_be_bytes_into(&mut key_buf);
-        let key = Bytes32::from_array(key_buf);
-        let value = system.io.storage_read::<false>(
-            THIS_EE_TYPE,
-            self.gas.resources_mut(),
-            &self.address,
-            &key,
-        )?;
+        let le: bool = <S::IO as zk_ee::system::IOSubsystem>::STORAGE_SLOTS_LE;
+        // the slot receives the value below, so the key conversion may mangle it; with a
+        // little-endian model the key is the slot's own bytes
+        let mut key = core::mem::MaybeUninit::<Bytes32>::uninit();
+        if le {
+            // SAFETY: an initialized slot and 32 writable bytes
+            unsafe {
+                U256::copy_slot_to_bytes(
+                    stack_head as *const U256,
+                    crate::utils::bytes32_as_mut_array(&mut key).as_mut_ptr(),
+                )
+            };
+        } else {
+            stack_head.bytereverse_and_write_le(crate::utils::bytes32_as_mut_array(&mut key));
+        }
+        // SAFETY: fully written
+        let key = unsafe { key.assume_init_ref() };
+        let slot = stack_head as *mut U256;
+        system
+            .io
+            .storage_read_raw_and_place::<false>(
+                THIS_EE_TYPE,
+                self.gas.resources_mut(),
+                &self.address,
+                key,
+                |value| {
+                    // SAFETY: `slot` is a slot of the stack; the value goes straight from
+                    // the cache into it
+                    unsafe {
+                        if le {
+                            U256::copy_bytes_into_slot(value.as_u8_array_ref().as_ptr(), slot)
+                        } else {
+                            U256::write_be_bytes_into_slot(value.as_u8_array_ref().as_ptr(), slot)
+                        }
+                    }
+                },
+            )
+            .map_err(|e| Self::system_error(e))?;
 
-        *stack_head = U256::from_be_bytes(value.as_u8_array_ref());
-
-        tracer.on_storage_read(THIS_EE_TYPE, false, self.address, key, value);
+        // SAFETY: the slot was just written
+        let value = Bytes32::from_array(unsafe { &*slot }.to_be_bytes());
+        let mut traced_key = *key;
+        if le {
+            traced_key.bytereverse();
+        }
+        tracer.on_storage_read(THIS_EE_TYPE, false, self.address, traced_key, value);
 
         Ok(())
     }
@@ -134,21 +173,54 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
         system: &mut System<S>,
         tracer: &mut impl Tracer<S>,
     ) -> InstructionResult {
-        self.gas.spend_gas_and_native(0, TLOAD_NATIVE_COST)?;
+        self.gas.spend_step_gas_and_native(0, TLOAD_NATIVE_COST)?;
         let stack_head = self.stack.top_mut()?;
-        let mut key_buf = [0u8; 32];
-        stack_head.write_be_bytes_into(&mut key_buf);
-        let key = Bytes32::from_array(key_buf);
-        let value = system.io.storage_read::<true>(
-            THIS_EE_TYPE,
-            self.gas.resources_mut(),
-            &self.address,
-            &key,
-        )?;
+        let le: bool = <S::IO as zk_ee::system::IOSubsystem>::STORAGE_SLOTS_LE;
+        // the slot receives the value below, so the key conversion may mangle it; with a
+        // little-endian model the key is the slot's own bytes
+        let mut key = core::mem::MaybeUninit::<Bytes32>::uninit();
+        if le {
+            // SAFETY: an initialized slot and 32 writable bytes
+            unsafe {
+                U256::copy_slot_to_bytes(
+                    stack_head as *const U256,
+                    crate::utils::bytes32_as_mut_array(&mut key).as_mut_ptr(),
+                )
+            };
+        } else {
+            stack_head.bytereverse_and_write_le(crate::utils::bytes32_as_mut_array(&mut key));
+        }
+        // SAFETY: fully written
+        let key = unsafe { key.assume_init_ref() };
+        let slot = stack_head as *mut U256;
+        system
+            .io
+            .storage_read_raw_and_place::<true>(
+                THIS_EE_TYPE,
+                self.gas.resources_mut(),
+                &self.address,
+                key,
+                |value| {
+                    // SAFETY: `slot` is a slot of the stack; the value goes straight from
+                    // the cache into it
+                    unsafe {
+                        if le {
+                            U256::copy_bytes_into_slot(value.as_u8_array_ref().as_ptr(), slot)
+                        } else {
+                            U256::write_be_bytes_into_slot(value.as_u8_array_ref().as_ptr(), slot)
+                        }
+                    }
+                },
+            )
+            .map_err(|e| Self::system_error(e))?;
 
-        *stack_head = U256::from_be_bytes(value.as_u8_array_ref());
-
-        tracer.on_storage_read(THIS_EE_TYPE, true, self.address, key, value);
+        // SAFETY: the slot was just written
+        let value = Bytes32::from_array(unsafe { &*slot }.to_be_bytes());
+        let mut traced_key = *key;
+        if le {
+            traced_key.bytereverse();
+        }
+        tracer.on_storage_read(THIS_EE_TYPE, true, self.address, traced_key, value);
 
         Ok(())
     }
@@ -158,30 +230,62 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
         system: &mut System<S>,
         tracer: &mut impl Tracer<S>,
     ) -> InstructionResult {
-        self.gas.spend_gas_and_native(0, SSTORE_NATIVE_COST)?;
+        self.gas.spend_step_gas_and_native(0, SSTORE_NATIVE_COST)?;
         if self.is_static_frame() {
             return Err(EvmError::StateChangeDuringStaticCall.into());
         }
         if self.gas.gas_left() <= CALL_STIPEND {
             return Err(EvmError::InvalidOperandOOG.into());
         }
-        let (index, value) = self.stack.pop_2()?;
-        let mut index_buf = [0u8; 32];
-        index.write_be_bytes_into(&mut index_buf);
-        let index = Bytes32::from_array(index_buf);
-        let mut value_buf = [0u8; 32];
-        value.write_be_bytes_into(&mut value_buf);
-        let value = Bytes32::from_array(value_buf);
+        let le: bool = <S::IO as zk_ee::system::IOSubsystem>::STORAGE_SLOTS_LE;
+        // the popped slots are scratch, so the conversions may mangle them; with a
+        // little-endian model the key and the value are the slots' own bytes
+        let (index, value) = self.stack.pop_2_mut()?;
+        let mut index_bytes = core::mem::MaybeUninit::<Bytes32>::uninit();
+        let mut value_bytes = core::mem::MaybeUninit::<Bytes32>::uninit();
+        if le {
+            // SAFETY: initialized slots and 32 writable bytes each
+            unsafe {
+                U256::copy_slot_to_bytes(
+                    index as *const U256,
+                    crate::utils::bytes32_as_mut_array(&mut index_bytes).as_mut_ptr(),
+                );
+                U256::copy_slot_to_bytes(
+                    value as *const U256,
+                    crate::utils::bytes32_as_mut_array(&mut value_bytes).as_mut_ptr(),
+                );
+            }
+        } else {
+            index.bytereverse_and_write_le(crate::utils::bytes32_as_mut_array(&mut index_bytes));
+            value.bytereverse_and_write_le(crate::utils::bytes32_as_mut_array(&mut value_bytes));
+        }
+        // SAFETY: fully written
+        let (index, value) =
+            unsafe { (index_bytes.assume_init_ref(), value_bytes.assume_init_ref()) };
 
-        system.io.storage_write::<false>(
+        system
+            .io
+            .storage_write_raw::<false>(
+                THIS_EE_TYPE,
+                self.gas.resources_mut(),
+                &self.address,
+                index,
+                value,
+            )
+            .map_err(|e| Self::system_error(e))?;
+
+        let (mut traced_index, mut traced_value) = (*index, *value);
+        if le {
+            traced_index.bytereverse();
+            traced_value.bytereverse();
+        }
+        tracer.on_storage_write(
             THIS_EE_TYPE,
-            self.gas.resources_mut(),
-            &self.address,
-            &index,
-            &value,
-        )?;
-
-        tracer.on_storage_write(THIS_EE_TYPE, false, self.address, index, value);
+            false,
+            self.address,
+            traced_index,
+            traced_value,
+        );
 
         // This is an example of what would need to be done with tracing
         if Self::PRINT_OPCODES {
@@ -204,26 +308,52 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
         system: &mut System<S>,
         tracer: &mut impl Tracer<S>,
     ) -> InstructionResult {
-        self.gas.spend_gas_and_native(0, TSTORE_NATIVE_COST)?;
+        self.gas.spend_step_gas_and_native(0, TSTORE_NATIVE_COST)?;
         if self.is_static_frame() {
             return Err(EvmError::StateChangeDuringStaticCall.into());
         }
-        let (index, value) = self.stack.pop_2()?;
-        let mut index_buf = [0u8; 32];
-        index.write_be_bytes_into(&mut index_buf);
-        let index = Bytes32::from_array(index_buf);
-        let mut value_buf = [0u8; 32];
-        value.write_be_bytes_into(&mut value_buf);
-        let value = Bytes32::from_array(value_buf);
-        system.io.storage_write::<true>(
-            THIS_EE_TYPE,
-            self.gas.resources_mut(),
-            &self.address,
-            &index,
-            &value,
-        )?;
+        let le: bool = <S::IO as zk_ee::system::IOSubsystem>::STORAGE_SLOTS_LE;
+        // the popped slots are scratch, so the conversions may mangle them; with a
+        // little-endian model the key and the value are the slots' own bytes
+        let (index, value) = self.stack.pop_2_mut()?;
+        let mut index_bytes = core::mem::MaybeUninit::<Bytes32>::uninit();
+        let mut value_bytes = core::mem::MaybeUninit::<Bytes32>::uninit();
+        if le {
+            // SAFETY: initialized slots and 32 writable bytes each
+            unsafe {
+                U256::copy_slot_to_bytes(
+                    index as *const U256,
+                    crate::utils::bytes32_as_mut_array(&mut index_bytes).as_mut_ptr(),
+                );
+                U256::copy_slot_to_bytes(
+                    value as *const U256,
+                    crate::utils::bytes32_as_mut_array(&mut value_bytes).as_mut_ptr(),
+                );
+            }
+        } else {
+            index.bytereverse_and_write_le(crate::utils::bytes32_as_mut_array(&mut index_bytes));
+            value.bytereverse_and_write_le(crate::utils::bytes32_as_mut_array(&mut value_bytes));
+        }
+        // SAFETY: fully written
+        let (index, value) =
+            unsafe { (index_bytes.assume_init_ref(), value_bytes.assume_init_ref()) };
+        system
+            .io
+            .storage_write_raw::<true>(
+                THIS_EE_TYPE,
+                self.gas.resources_mut(),
+                &self.address,
+                index,
+                value,
+            )
+            .map_err(|e| Self::system_error(e))?;
 
-        tracer.on_storage_write(THIS_EE_TYPE, true, self.address, index, value);
+        let (mut traced_index, mut traced_value) = (*index, *value);
+        if le {
+            traced_index.bytereverse();
+            traced_value.bytereverse();
+        }
+        tracer.on_storage_write(THIS_EE_TYPE, true, self.address, traced_index, traced_value);
 
         Ok(())
     }
@@ -235,7 +365,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
         tracer: &mut impl Tracer<S>,
     ) -> InstructionResult {
         assert!(N <= MAX_EVENT_TOPICS);
-        self.gas.spend_gas_and_native(0, LOG_NATIVE_COST)?;
+        self.gas.spend_step_gas_and_native(0, LOG_NATIVE_COST)?;
 
         if self.is_static_frame() {
             return Err(EvmError::StateChangeDuringStaticCall.into());
@@ -258,14 +388,16 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
 
         tracer.on_event(THIS_EE_TYPE, &self.address, &topics, data);
 
-        system.emit_event(
-            hooks,
-            ExecutionEnvironmentType::EVM,
-            self.gas.resources_mut(),
-            &self.address,
-            &topics,
-            data,
-        )?;
+        system
+            .emit_event(
+                hooks,
+                ExecutionEnvironmentType::EVM,
+                self.gas.resources_mut(),
+                &self.address,
+                &topics,
+                data,
+            )
+            .map_err(|e| Self::system_error(e))?;
 
         Ok(())
     }
@@ -276,7 +408,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
         tracer: &mut impl Tracer<S>,
     ) -> InstructionResult {
         self.gas
-            .spend_gas_and_native(gas_constants::SELFDESTRUCT, SELFDESTRUCT_NATIVE_COST)?;
+            .spend_step_gas_and_native(gas_constants::SELFDESTRUCT, SELFDESTRUCT_NATIVE_COST)?;
 
         if self.is_static_frame() {
             return Err(EvmError::StateChangeDuringStaticCall.into());
@@ -292,7 +424,8 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                 &self.address,
                 &beneficiary,
             )
-            .map_err(wrap_error!())?;
+            .map_err(wrap_error!())
+            .map_err(|e| Self::subsystem_error(e))?;
 
         tracer.evm_tracer().on_selfdestruct(
             beneficiary,
@@ -309,7 +442,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
         external_call_dest: &mut Option<EVMCallRequest<S>>,
         tracer: &mut impl Tracer<S>,
     ) -> InstructionResult {
-        self.gas.spend_gas_and_native(
+        self.gas.spend_step_gas_and_native(
             gas_constants::CREATE,
             if IS_CREATE2 {
                 native_resource_constants::CREATE2_NATIVE_COST
@@ -357,19 +490,25 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                 salt,
                 &self.address,
                 &self.heap[deployment_code.clone()],
-            )?
+            )
+            .map_err(|e| Self::subsystem_error(e))?
         } else {
-            let deployer_nonce = self.gas.resources.with_infinite_ergs(|inf_resources| {
-                system
-                    .io
-                    .read_nonce(THIS_EE_TYPE, inf_resources, &self.address)
-            })?;
+            let deployer_nonce = self
+                .gas
+                .resources
+                .with_infinite_ergs(|inf_resources| {
+                    system
+                        .io
+                        .read_nonce(THIS_EE_TYPE, inf_resources, &self.address)
+                })
+                .map_err(|e| Self::system_error(e))?;
 
             Self::derive_address_for_deployment_create(
                 self.gas.resources_mut(),
                 &self.address,
                 deployer_nonce,
-            )?
+            )
+            .map_err(|e| Self::subsystem_error(e))?
         };
 
         // at this preemption point we give all resources to the system
@@ -425,7 +564,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
         external_call_dest: &mut Option<EVMCallRequest<S>>,
     ) -> InstructionResult {
         self.gas
-            .spend_gas_and_native(0, native_resource_constants::CALL_NATIVE_COST)?;
+            .spend_step_gas_and_native(0, native_resource_constants::CALL_NATIVE_COST)?;
         self.clear_last_returndata();
         // TODO optimize stack operations
         let (gas_to_pass, to) = self.stack.pop_2()?;
@@ -494,7 +633,9 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
         let all_resources = self.gas.take_resources();
 
         *external_call_dest = Some(EVMCallRequest {
-            ergs_to_pass: Ergs(gas_to_pass.saturating_mul(ERGS_PER_GAS)),
+            ergs_to_pass: <S::Resources as Resources>::Ergs::from_legacy_gas_saturating(
+                *gas_to_pass,
+            ),
             call_value: value,
             destination_address: to,
             input_data: calldata,

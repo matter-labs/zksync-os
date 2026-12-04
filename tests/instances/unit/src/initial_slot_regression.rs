@@ -20,16 +20,17 @@ use rig::forward_system::run::query_processors::{
 };
 use rig::forward_system::run::test_impl::{InMemoryPreimageSource, InMemoryTree};
 use rig::forward_system::run::ReadStorage;
-use rig::oracle_provider::{OracleQueryProcessor, RamPeek, ZkEENonDeterminismSource};
+use rig::oracle_provider::{
+    respond_to_every_target, OracleQueryProcessor, RunMode, ZkEENonDeterminismSource,
+};
 use rig::ruint::aliases::B160;
 use rig::zk_ee::common_structs::{
     da_commitment_scheme::DACommitmentScheme, derive_flat_storage_key, ProofData,
 };
 use rig::zk_ee::oracle::basic_queries::InitialStorageSlotQuery;
-use rig::zk_ee::oracle::simple_oracle_query::SimpleOracleQuery;
-use rig::zk_ee::oracle::usize_serialization::dyn_usize_iterator::DynUsizeIterator;
-use rig::zk_ee::oracle::usize_serialization::{UsizeDeserializable, UsizeSerializable};
-use rig::zk_ee::storage_types::{InitialStorageSlotData, StorageAddress};
+use rig::zk_ee::oracle::memory_io::host::{QuerierMemory, ReadQueryInput, WriteQueryOutput};
+use rig::zk_ee::oracle::memory_io::OracleQuery;
+use rig::zk_ee::storage_types::InitialStorageSlotData;
 use rig::zk_ee::system::metadata::chain_config::ChainConfig;
 use rig::zk_ee::system::metadata::zk_metadata::BlockMetadataFromOracle;
 use rig::zk_ee::types_config::EthereumIOTypesConfig;
@@ -55,30 +56,25 @@ impl<S: ReadStorage> MaliciousStorageResponder<S> {
 }
 
 impl<S: ReadStorage> OracleQueryProcessor for MaliciousStorageResponder<S> {
-    fn supported_query_ids(&self) -> Vec<u32> {
+    fn supported_memory_query_ids(&self) -> Vec<u32> {
         Self::SUPPORTED_QUERY_IDS.to_vec()
     }
 
-    fn supports_query_id(&self, query_id: u32) -> bool {
-        Self::SUPPORTED_QUERY_IDS.contains(&query_id)
-    }
-
-    fn process_buffered_query(
+    fn process_memory_query(
         &mut self,
         query_id: u32,
-        query: Vec<usize>,
-        _memory: &dyn RamPeek,
-    ) -> Box<dyn ExactSizeIterator<Item = usize> + 'static + Send + Sync> {
+        input_word: usize,
+        memory: &dyn QuerierMemory,
+        mode: RunMode,
+        native_run_responses: &mut Vec<u32>,
+        guest_run_responses: &mut Vec<u32>,
+    ) {
         assert!(Self::SUPPORTED_QUERY_IDS.contains(&query_id));
 
-        match query_id {
+        let response = match query_id {
             InitialStorageSlotQuery::<EthereumIOTypesConfig>::QUERY_ID => {
-                let StorageAddress { address, key } = <InitialStorageSlotQuery<
-                    EthereumIOTypesConfig,
-                > as SimpleOracleQuery>::Input::from_iter(
-                    &mut query.into_iter()
-                )
-                .expect("must deserialize the address/slot");
+                let (address, key) = <(B160, Bytes32)>::read_input(memory, input_word)
+                    .expect("must read the address/slot");
                 let flat_key = derive_flat_storage_key(&address, &key);
                 let slot_data: InitialStorageSlotData<EthereumIOTypesConfig> =
                     if let Some(cold) = self.storage.read(flat_key) {
@@ -107,10 +103,13 @@ impl<S: ReadStorage> OracleQueryProcessor for MaliciousStorageResponder<S> {
                             }
                         }
                     };
-                DynUsizeIterator::from_constructor(slot_data, UsizeSerializable::iter)
+                let mut response = vec![];
+                slot_data.write_output(&mut response);
+                response
             }
             _ => unreachable!(),
-        }
+        };
+        respond_to_every_target(mode, response, native_run_responses, guest_run_responses);
     }
 }
 
@@ -181,9 +180,9 @@ impl TestingOracleFactory<false> for InvalidInitialValueOracleFactory {
         proof_data: Option<ProofData<FlatStorageCommitment<{ TREE_HEIGHT }>>>,
         da_commitment_scheme: Option<DACommitmentScheme>,
         _add_uart: bool,
-        _use_native_callable_oracles: bool,
+        mode: RunMode,
     ) -> ZkEENonDeterminismSource {
-        self.build_oracle(
+        let mut oracle = self.build_oracle(
             block_metadata,
             chain_config,
             state_tree,
@@ -191,7 +190,9 @@ impl TestingOracleFactory<false> for InvalidInitialValueOracleFactory {
             tx_source,
             proof_data,
             da_commitment_scheme,
-        )
+        );
+        oracle.set_run_mode(mode);
+        oracle
     }
 
     fn create_proof_oracle(
@@ -206,9 +207,9 @@ impl TestingOracleFactory<false> for InvalidInitialValueOracleFactory {
         proof_data: Option<ProofData<FlatStorageCommitment<{ TREE_HEIGHT }>>>,
         da_commitment_scheme: Option<DACommitmentScheme>,
         _add_uart: bool,
-        _use_native_callable_oracles: bool,
+        mode: RunMode,
     ) -> ZkEENonDeterminismSource {
-        self.build_oracle(
+        let mut oracle = self.build_oracle(
             block_metadata,
             chain_config,
             state_tree,
@@ -216,7 +217,9 @@ impl TestingOracleFactory<false> for InvalidInitialValueOracleFactory {
             tx_source,
             proof_data,
             da_commitment_scheme,
-        )
+        );
+        oracle.set_run_mode(mode);
+        oracle
     }
 }
 
