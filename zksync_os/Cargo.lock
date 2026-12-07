@@ -293,7 +293,6 @@ dependencies = [
  "either",
  "evm_interpreter",
  "hashbrown 0.17.1",
- "modexp",
  "paste",
  "ruint",
  "storage_models",
@@ -754,10 +753,6 @@ checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
 ]
-
-[[package]]
-name = "modexp"
-version = "0.1.0"
 
 [[package]]
 name = "non_determinism_source"

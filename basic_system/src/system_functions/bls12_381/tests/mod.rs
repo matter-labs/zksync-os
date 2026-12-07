@@ -100,6 +100,7 @@ fn execute_pairs<F>(
 ) -> (
     Result<(), SubsystemError<Bls12PrecompileErrors>>,
     TestResources,
+    Vec<u8>,
 )
 where
     F: SystemFunctionExt<TestResources, Bls12PrecompileErrors>,
@@ -114,7 +115,7 @@ where
         &mut zk_ee::system::logger::NullLogger,
         Global,
     );
-    (result, resources)
+    (result, resources, output)
 }
 
 /// One pair over the endpoint's bound is charged `(gas, native)`, then rejected as an input size
@@ -125,7 +126,7 @@ where
     Advised: SystemFunctionExt<TestResources, Bls12PrecompileErrors>,
     Plain: SystemFunctionExt<TestResources, Bls12PrecompileErrors>,
 {
-    let (result, resources) = execute_pairs::<Advised>(0xff, pair_len, bound + 1);
+    let (result, resources, output) = execute_pairs::<Advised>(0xff, pair_len, bound + 1);
     assert!(matches!(
         result,
         Err(SubsystemError::LeafUsage(err))
@@ -134,9 +135,11 @@ where
     let mut charged = TestResources::FORMAL_INFINITE;
     charged.charge_legacy_gas_and_native(gas, native).unwrap();
     assert_eq!(resources, charged);
+    assert!(output.is_empty());
 
-    let (result, _) = execute_pairs::<Plain>(0, pair_len, bound);
+    let (result, _, output) = execute_pairs::<Plain>(0, pair_len, bound);
     assert!(result.is_ok());
+    assert!(!output.is_empty());
 }
 
 /// The charge of an MSM of `pairs` pairs, as the precompile computes it

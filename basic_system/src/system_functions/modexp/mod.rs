@@ -335,7 +335,7 @@ fn modexp_as_system_function_inner<
     // an input declaring large lengths with a minimal payload from forcing
     // large allocations / zero-fills before any commensurate charge. The
     // EIP-7823 cap above bounds the lengths too, and with them the output
-    // buffer; this check keeps the charge ahead of the work regardless.
+    // buffer; this check keeps the resource check ahead of the work regardless.
     let gas = gas_cost(base_len as u64, exp_len as u64, mod_len as u64, &exp_highp)?;
     let ergs = <R::Ergs as ErgsResource>::from_legacy_gas(gas).ok_or(out_of_ergs_error!())?;
     let conservative_native =

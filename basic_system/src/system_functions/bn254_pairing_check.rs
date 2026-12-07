@@ -183,6 +183,8 @@ mod test {
 
         let (result, _, dst) = execute(bound);
         assert!(result.is_ok());
-        assert_eq!(dst[31], 1);
+        let mut expected = [0u8; 32];
+        expected[31] = 1;
+        assert_eq!(dst, expected);
     }
 }
