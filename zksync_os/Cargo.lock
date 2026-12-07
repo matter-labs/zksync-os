@@ -31,6 +31,7 @@ version = "0.3.0"
 name = "airbender-crypto"
 version = "0.3.0"
 dependencies = [
+ "airbender-oracle",
  "ark-bls12-381",
  "ark-bn254",
  "ark-ec",
@@ -74,6 +75,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "airbender-oracle"
+version = "0.3.0"
+dependencies = [
+ "riscv_common",
 ]
 
 [[package]]
@@ -285,7 +293,6 @@ dependencies = [
  "either",
  "evm_interpreter",
  "hashbrown 0.17.1",
- "modexp",
  "paste",
  "ruint",
  "storage_models",
@@ -746,10 +753,6 @@ checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
 ]
-
-[[package]]
-name = "modexp"
-version = "0.1.0"
 
 [[package]]
 name = "non_determinism_source"
@@ -1312,6 +1315,7 @@ name = "zk_ee"
 version = "0.1.0"
 dependencies = [
  "airbender-crypto",
+ "airbender-oracle",
  "arrayvec",
  "cfg-if",
  "cycle_marker",

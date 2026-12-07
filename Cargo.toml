@@ -109,21 +109,22 @@ zksync_os_evm_errors = { version = "0.1.3", default-features = false }
 zksync_os_interface = { version = "0.1.3" }
 
 # zksync-airbender deps: the GKR-based prover stack, for now from a local
-# checkout on branch `av_add_signed_mul_div_in_simulator` (`av_gkr_compiler` +
-# signed mul/div in the interpreter). The local airbender-platform checkout
-# (path deps below) points at the same checkout, so both sides see one copy of
-# every airbender crate.
+# checkout of `av_gkr_compiler` at c5367e3d (the last commit before
+# `ProofTarget` gained `Compression` and `L1`, which airbender-host does not
+# handle yet). The local airbender-platform checkout (path deps below) points
+# at the same checkout, so both sides see one copy of every airbender crate.
 riscv_transpiler = { path = "../zksync-airbender/riscv_transpiler" }
 blake2s_u32 = { path = "../zksync-airbender/blake2s_u32", default-features = false }
 common_constants = { path = "../zksync-airbender/common_constants", default-features = false }
 full_statement_verifier = { path = "../zksync-airbender/full_statement_verifier", default-features = false }
 
-# airbender-platform: local checkout (branch `av_integrate_v3`), ported to the
-# `av_gkr_compiler` airbender.
+# airbender-platform: local checkout of `ye_accelerators_api`
+# (matter-labs/airbender-platform#96, on `av_integrate_v3`).
 airbender-guest = { path = "../airbender-platform/crates/airbender-guest" }
 airbender-host = { path = "../airbender-platform/crates/airbender-host", default-features = false }
 airbender-sdk = { path = "../airbender-platform/crates/airbender-sdk" }
 crypto = { path = "../airbender-platform/crates/airbender-crypto", package = "airbender-crypto", default-features = false }
+airbender-oracle = { path = "../airbender-platform/crates/airbender-oracle" }
 
 seq-macro = { version = "0.3.6", default-features = false }
 
