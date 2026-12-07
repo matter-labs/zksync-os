@@ -2171,7 +2171,6 @@ dependencies = [
  "evm_interpreter",
  "hashbrown 0.17.1",
  "hex",
- "modexp",
  "num-bigint",
  "num-traits",
  "oracle_provider",

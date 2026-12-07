@@ -42,8 +42,10 @@ fn interface_error_of(error: Bls12Error) -> Bls12PrecompileSubsystemError {
             interface_error!(Bls12PrecompileInterfaceError::InvalidInputSize)
         }
         // More pairs than fit the endpoints' buffers, sized for EIP-7825's 2^24 gas per
-        // transaction; reachable only where a chain raises `max_tx_gas_limit` above it.
-        // EIP-2537 would accept such a call: here it fails, after its gas is charged.
+        // transaction. A transaction can still pay for them: service transactions get
+        // `MAX_TX_GAS_LIMIT`, L1->L2 and upgrade transactions their own gas limit (bounded only
+        // by what L1 accepts), and a chain may raise `max_tx_gas_limit`. EIP-2537 would accept
+        // such a call; here it fails, after its gas is charged.
         Bls12Error::TooManyPairs => {
             interface_error!(Bls12PrecompileInterfaceError::InvalidInputSize)
         }
