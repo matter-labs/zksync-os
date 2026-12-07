@@ -31,7 +31,7 @@ pub const DISCOUNT_TABLE_G2_MSM: [u16; 128] = [
     533, 532, 532, 531, 530, 530, 529, 528, 528, 527, 526, 526, 525, 524, 524,
 ];
 
-fn compute_cost(
+pub(super) fn compute_cost(
     input_len: usize,
     pair_len: usize,
     per_pair_cost: u64,

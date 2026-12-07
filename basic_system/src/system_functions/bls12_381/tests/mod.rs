@@ -2,7 +2,7 @@ use super::*;
 use std::alloc::Global;
 use zk_ee::{
     reference_implementations::{BaseResources, DecreasingNative},
-    system::{errors::subsystem::SubsystemError, Resource, SystemFunctionExt},
+    system::{errors::subsystem::SubsystemError, Resource, Resources, SystemFunctionExt},
 };
 
 type TestResources = BaseResources<DecreasingNative>;
@@ -91,8 +91,10 @@ fn malformed_pairing_input_is_free() {
     );
 }
 
-/// A call with `pairs` all-zero pairs (points at infinity, zero scalars) of `pair_len` bytes
-fn execute_zero_pairs<F>(
+/// A call with `pairs` pairs of `pair_len` bytes, every byte `byte` (zero: points at infinity
+/// and zero scalars; `0xff`: no valid encoding)
+fn execute_pairs<F>(
+    byte: u8,
     pair_len: usize,
     pairs: usize,
 ) -> (
@@ -105,7 +107,7 @@ where
     let mut output = Vec::new();
     let mut resources = TestResources::FORMAL_INFINITE;
     let result = F::execute(
-        &vec![0u8; pair_len * pairs],
+        &vec![byte; pair_len * pairs],
         &mut output,
         &mut resources,
         &mut Unqueried,
@@ -115,46 +117,90 @@ where
     (result, resources)
 }
 
-/// One pair over the endpoint's bound is charged, then rejected as an input size error before
-/// any parsing or oracle query; the bound itself is accepted.
-fn assert_pair_bound<Advised, Plain>(pair_len: usize, bound: usize)
+/// One pair over the endpoint's bound is charged `(gas, native)`, then rejected as an input size
+/// error before any oracle query, and before parsing: the pairs are no valid encoding, which
+/// parsing would reject as a point or field error. The bound itself is accepted.
+fn assert_pair_bound<Advised, Plain>(pair_len: usize, bound: usize, (gas, native): (u64, u64))
 where
     Advised: SystemFunctionExt<TestResources, Bls12PrecompileErrors>,
     Plain: SystemFunctionExt<TestResources, Bls12PrecompileErrors>,
 {
-    let (result, resources) = execute_zero_pairs::<Advised>(pair_len, bound + 1);
+    let (result, resources) = execute_pairs::<Advised>(0xff, pair_len, bound + 1);
     assert!(matches!(
         result,
         Err(SubsystemError::LeafUsage(err))
             if err.0 == Bls12PrecompileInterfaceError::InvalidInputSize
     ));
-    assert_ne!(resources, TestResources::FORMAL_INFINITE);
+    let mut charged = TestResources::FORMAL_INFINITE;
+    charged.charge_legacy_gas_and_native(gas, native).unwrap();
+    assert_eq!(resources, charged);
 
-    let (result, _) = execute_zero_pairs::<Plain>(pair_len, bound);
+    let (result, _) = execute_pairs::<Plain>(0, pair_len, bound);
     assert!(result.is_ok());
+}
+
+/// The charge of an MSM of `pairs` pairs, as the precompile computes it
+fn msm_cost(
+    pair_len: usize,
+    pairs: usize,
+    gas: u64,
+    native: u64,
+    table: &[u16; 128],
+) -> (u64, u64) {
+    let len = pair_len * pairs;
+    (
+        msm::compute_cost(len, pair_len, gas, table),
+        msm::compute_cost(len, pair_len, native, table),
+    )
 }
 
 #[test]
 fn g1_msm_over_the_pair_bound_fails() {
+    let bound = crypto::precompiles::MAX_BLS12_381_G1_MSM_PAIRS;
+    let cost = msm_cost(
+        G1_MSM_PAIR_LEN,
+        bound + 1,
+        msm::BLS12_381_G1_MSM_PER_POINT_GAS,
+        crate::cost_constants::BLS12_381_G1MSM_PER_POINT_NATIVE_COST,
+        &msm::DISCOUNT_TABLE_G1_MSM,
+    );
     assert_pair_bound::<Bls12381G1MSMPrecompile<true>, Bls12381G1MSMPrecompile<false>>(
         G1_MSM_PAIR_LEN,
-        crypto::precompiles::MAX_BLS12_381_G1_MSM_PAIRS,
+        bound,
+        cost,
     );
 }
 
 #[test]
 fn g2_msm_over_the_pair_bound_fails() {
+    let bound = crypto::precompiles::MAX_BLS12_381_G2_MSM_PAIRS;
+    let cost = msm_cost(
+        G2_MSM_PAIR_LEN,
+        bound + 1,
+        msm::BLS12_381_G2_MSM_PER_POINT_GAS,
+        crate::cost_constants::BLS12_381_G2MSM_PER_POINT_NATIVE_COST,
+        &msm::DISCOUNT_TABLE_G2_MSM,
+    );
     assert_pair_bound::<Bls12381G2MSMPrecompile<true>, Bls12381G2MSMPrecompile<false>>(
         G2_MSM_PAIR_LEN,
-        crypto::precompiles::MAX_BLS12_381_G2_MSM_PAIRS,
+        bound,
+        cost,
     );
 }
 
 #[test]
 fn pairing_over_the_pair_bound_fails() {
+    let bound = crypto::precompiles::MAX_BLS12_381_PAIRS;
+    let pairs = (bound + 1) as u64;
+    let cost = (
+        pairing::BLS12_381_PAIRING_FIXED_GAS + pairing::BLS12_381_PAIRING_PER_PAIR_GAS * pairs,
+        crate::cost_constants::BLS12_381_PAIRING_NATIVE_COST
+            + crate::cost_constants::BLS12_381_PAIRING_PER_PAIR_NATIVE_COST * pairs,
+    );
     assert_pair_bound::<Bls12381PairingCheckPrecompile<true>, Bls12381PairingCheckPrecompile<false>>(
         BLS12_381_PAIR_LEN,
-        crypto::precompiles::MAX_BLS12_381_PAIRS,
+        bound,
+        cost,
     );
 }
 

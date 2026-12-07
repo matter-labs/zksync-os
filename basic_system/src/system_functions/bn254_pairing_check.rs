@@ -142,4 +142,47 @@ mod test {
 
         assert_eq!(expected, dst.as_slice());
     }
+
+    /// One pair over airbender-crypto's bound fails as an invalid point after its full charge,
+    /// though every pair is the point at infinity, which EIP-197 accepts; the bound itself passes
+    #[test]
+    fn one_pair_over_the_bound_fails_after_charging() {
+        let bound = crypto::precompiles::MAX_BN254_PAIRS;
+        let mut oracle = ZkEENonDeterminismSource::default();
+        oracle.add_external_processor(NativeFieldOpsQuery);
+        let mut execute = |pairs: usize| {
+            let mut resources = <BaseResources<DecreasingNative> as Resource>::FORMAL_INFINITE;
+            let mut dst = vec![];
+            let result = Bn254PairingCheckImpl::<true>::execute(
+                &vec![0u8; 192 * pairs],
+                &mut dst,
+                &mut resources,
+                &mut oracle,
+                &mut NullLogger,
+                std::alloc::Global,
+            );
+            (result, resources, dst)
+        };
+
+        let (result, resources, dst) = execute(bound + 1);
+        assert!(matches!(
+            result,
+            Err(SubsystemError::LeafUsage(err))
+                if err.0 == Bn254PairingCheckInterfaceError::InvalidPoint
+        ));
+        assert!(dst.is_empty());
+        let pairs = (bound + 1) as u64;
+        let mut charged = <BaseResources<DecreasingNative> as Resource>::FORMAL_INFINITE;
+        charged
+            .charge_legacy_gas_and_native(
+                BN254_PAIRING_STATIC_COST_GAS + BN254_PAIRING_COST_PER_PAIR_GAS * pairs,
+                BN254_PAIRING_BASE_NATIVE_COST + BN254_PAIRING_PER_PAIR_NATIVE_COST * pairs,
+            )
+            .unwrap();
+        assert_eq!(resources, charged);
+
+        let (result, _, dst) = execute(bound);
+        assert!(result.is_ok());
+        assert_eq!(dst[31], 1);
+    }
 }
