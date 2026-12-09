@@ -172,7 +172,10 @@ pub fn run_block(
     if !only_forward {
         info!("Starting base layer proofs...");
         let result = prover.prove(&_prover_input).expect("proving failed");
-        info!("Done with base layer proofs in {} cycles", result.cycles);
+        info!(
+            "Done with base layer proofs in {} cycles",
+            result.final_layer_cycles
+        );
     }
 
     let db_write_start = Instant::now();
