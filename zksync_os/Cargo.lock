@@ -577,7 +577,6 @@ version = "0.1.0"
 dependencies = [
  "common_constants",
  "rand 0.9.4",
- "seq-macro",
  "serde",
 ]
 
@@ -1252,7 +1251,6 @@ dependencies = [
  "prover",
  "serde",
  "transcript",
- "unroll",
 ]
 
 [[package]]
