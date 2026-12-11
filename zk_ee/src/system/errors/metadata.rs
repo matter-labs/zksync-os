@@ -1,6 +1,6 @@
 use super::{context::ErrorContext, location::ErrorLocation};
 
-#[cfg_attr(target_arch = "riscv32", derive(Copy))]
+#[cfg_attr(proving_target, derive(Copy))]
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Metadata {
     pub location: ErrorLocation,

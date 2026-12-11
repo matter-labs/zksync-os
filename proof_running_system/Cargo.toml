@@ -31,7 +31,10 @@ fastrand = "2.0.2"
 [features]
 testing = ["zk_ee/testing", "evm_interpreter/testing", "basic_system/testing", "basic_bootloader/testing"]
 default = ["testing"]
-proving = ["crypto/proving", "basic_system/proving", "delegation"]
+proving = ["basic_system/proving", "delegation"]
+# The RV64 Binbender guest: the proving-target paths of the interpreter and of `zk_ee`
+binbender-guest = ["evm_interpreter/binbender-guest", "zk_ee/binbender-guest"]
+binbender_carry_ops = ["u256/binbender_carry_ops"]
 delegation = ["u256/delegation", "zk_ee/delegation", "evm_interpreter/delegation", "basic_system/delegation", "system_hooks/delegation", "basic_bootloader/delegation"]
 fri_precompile = ["basic_bootloader/fri_precompile", "system_hooks/fri_precompile"]
 scalloc = []

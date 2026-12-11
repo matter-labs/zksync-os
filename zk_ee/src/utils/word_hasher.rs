@@ -39,9 +39,25 @@ impl Hasher for WordHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
+        // The keys are words (addresses, slot keys, their arrays) hashed as their bytes: at a
+        // 4-byte boundary they are read as the words they are. A target without unaligned
+        // loads would otherwise assemble every chunk from four byte loads.
+        #[cfg(target_endian = "little")]
+        let bytes = if bytes.as_ptr().addr() % 4 == 0 {
+            // SAFETY: any four initialized bytes are a `u32`, and `align_to` puts only whole,
+            // aligned words in the middle part (all of them here, the start being aligned)
+            let (head, words, rest) = unsafe { bytes.align_to::<u32>() };
+            debug_assert!(head.is_empty());
+            for word in words {
+                self.mix(*word);
+            }
+            rest
+        } else {
+            bytes
+        };
         let (chunks, rest) = bytes.as_chunks::<4>();
         for chunk in chunks {
-            self.mix(u32::from_le_bytes(*chunk));
+            self.mix(crypto::byte_order64::read_u32_le(chunk));
         }
         if !rest.is_empty() {
             let mut tail = [0u8; 4];
@@ -111,6 +127,36 @@ mod tests {
         let tags: std::collections::BTreeSet<u64> = hashes.iter().map(|h| h >> 57).collect();
         assert!(tags.len() > 64, "the top bits are not stuck");
         assert_ne!(hash_of(&[1u64, 0]), hash_of(&[0u64, 1]), "position matters");
+    }
+
+    /// The aligned path and the byte path of `write` agree: every offset and length of a
+    /// buffer against the chunks read with `from_le_bytes`
+    #[test]
+    fn write_is_the_same_at_every_alignment() {
+        #[repr(align(8))]
+        struct Buffer([u8; 64]);
+        let mut buffer = Buffer([0; 64]);
+        for (i, byte) in buffer.0.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(0x9d).wrapping_add(0x71);
+        }
+        for offset in 0..8 {
+            for len in 0..=40 {
+                let bytes = &buffer.0[offset..offset + len];
+                let mut hasher = WordHasher::default();
+                hasher.write(bytes);
+                let mut expected = WordHasher::default();
+                for chunk in bytes.chunks(4) {
+                    let mut word = [0u8; 4];
+                    word[..chunk.len()].copy_from_slice(chunk);
+                    expected.mix(u32::from_le_bytes(word));
+                }
+                assert_eq!(
+                    hasher.finish(),
+                    expected.finish(),
+                    "offset {offset}, length {len}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -564,6 +564,17 @@ pub trait SystemFunctionsExt<R: Resources> {
         Self::MulModNonZeroModulus::execute(a, b, modulus, oracle)
     }
 
+    /// `slots[0] = slots[2] * slots[1] mod slots[0]` for the operands in one block, as MULMOD
+    /// finds them on the EVM stack: the modulus, the second factor, the first. The caller must
+    /// have checked that the modulus is non-zero; the slots of the factors are used as scratch
+    /// and hold unspecified values afterwards.
+    fn u256_mulmod_nonzero_modulus_in_slots<O: IOOracle>(
+        slots: &mut [u256::U256; 3],
+        oracle: &mut O,
+    ) {
+        Self::MulModNonZeroModulus::execute_in_slots(slots, oracle)
+    }
+
     /// `modulus = (a + b) mod modulus`. The caller must have checked that the modulus
     /// is non-zero; `a` is used as scratch and holds an unspecified value afterwards.
     fn u256_addmod_nonzero_modulus<O: IOOracle>(
@@ -632,6 +643,14 @@ pub trait MulModNonZeroModulusExt {
         modulus: &mut u256::U256,
         oracle: &mut O,
     );
+
+    /// The same for the operands in one block `[modulus, b, a]`, whose first slot receives the
+    /// result and whose other two are scratch: an implementation can work in the block (the
+    /// product over the factors, one address for the three in a query).
+    fn execute_in_slots<O: IOOracle>(slots: &mut [u256::U256; 3], oracle: &mut O) {
+        let [modulus, b, a] = slots;
+        Self::execute(a, b, modulus, oracle)
+    }
 }
 
 pub trait DivRemExt {

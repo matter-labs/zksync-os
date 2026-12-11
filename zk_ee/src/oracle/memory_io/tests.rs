@@ -567,20 +567,22 @@ mod packed {
     fn a_channel_word_carries_two_response_words_where_two_are_read() {
         let pair = |i: u64| i | (i + 1) << 32;
         let tape = [
-            // `read_word`: the low half, whatever the other one is
-            7 | HIGH_GARBAGE,
+            // Flag with only high bits set, then a narrow scalar
+            HIGH_GARBAGE,
+            7,
             // `read_u64`
             pair(10),
             // `write_words` of five words to an address aligned for `u64`
             pair(20),
             pair(22),
-            24 | HIGH_GARBAGE,
+            24,
             // and of four words to an address that is not
             pair(30),
             pair(32),
         ];
         let mut oracle = PackedWordChannelOracle::new(Tape(tape.into()));
         oracle.send_query(TEST_QUERY_ID, 0).unwrap();
+        assert!(oracle.read_short::<bool>().unwrap());
         assert_eq!(oracle.read_word().unwrap(), 7);
         assert_eq!(oracle.read_u64().unwrap(), pair(10));
 
@@ -593,6 +595,19 @@ mod packed {
         // SAFETY: four `u32` words past the first one fit into three `u64`s
         unsafe { oracle.write_words(aligned_plus_one(&mut unaligned), 4) }.unwrap();
         assert_eq!(unaligned, [30 << 32, 31 | 32 << 32, 33]);
+        assert!(oracle.channel().0.is_empty());
+    }
+
+    #[test]
+    fn rv64_scalars_lengths_and_final_word() {
+        let mut oracle =
+            PackedWordChannelOracle::new(Tape([HIGH_GARBAGE, 1 << 32, 2, 3, HIGH_GARBAGE].into()));
+        assert!(oracle.read_short::<u32>().is_err());
+        assert_eq!(oracle.read_response_len().unwrap(), 1 << 32);
+        assert_eq!(oracle.read_modexp_lengths().unwrap(), (4, 6));
+        let mut tail = [42u32];
+        assert!(unsafe { oracle.write_words(tail.as_mut_ptr(), 1) }.is_err());
+        assert_eq!(tail, [42]);
         assert!(oracle.channel().0.is_empty());
     }
 

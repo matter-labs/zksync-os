@@ -29,6 +29,8 @@ testing = ["zk_ee/testing"]
 cycle_marker = ["cycle_marker/log_to_file"]
 error_origins = []
 delegation = ["u256/delegation", "zk_ee/delegation"]
+# The RV64 Binbender guest: with `target_arch = "riscv64"` it sets `cfg(proving_target)`
+binbender-guest = ["zk_ee/binbender-guest"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(opcode_profile)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(opcode_profile)", "cfg(proving_target)"] }

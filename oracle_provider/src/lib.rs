@@ -644,6 +644,7 @@ pub struct ReadWitnessSource {
     guest_reads_native_responses: bool,
     /// The advice words of such a guest, which carry 64 bits each
     packed_read_items: Rc<RefCell<Vec<u64>>>,
+    query_word_offsets: Vec<(u32, usize)>,
 }
 
 impl ReadWitnessSource {
@@ -655,6 +656,7 @@ impl ReadWitnessSource {
             read_items: Rc::new(RefCell::new(vec![])),
             guest_reads_native_responses: false,
             packed_read_items: Rc::new(RefCell::new(vec![])),
+            query_word_offsets: Vec::new(),
         }
     }
 
@@ -663,18 +665,19 @@ impl ReadWitnessSource {
     /// words, so the words the querier of this process reads are recorded, and the responses
     /// in the representation of the RV32 guest are dropped.
     ///
-    /// The advice words of that guest carry 64 bits, and its oracle takes two response words
-    /// from one wherever the querier reads two at once (`PackedWordChannelOracle` of `zk_ee`).
-    /// The record follows the reads of this run, which are the reads of the guest: one advice
-    /// word for a `read_word` (in its low half), one for a `read_u64`, for a `write_words`
-    /// one for every two words and one more for the last of an odd number, and for the
-    /// iterator-based protocol one for the length and one for every `usize`. It is in
-    /// [`Self::get_packed_read_items`], and [`Self::get_read_items`] stays empty.
+    /// Each scalar, payload limb and native-word length occupies one u64.
+    /// Partial payload limbs are zero-extended. The iterator protocol also
+    /// counts native words. The RV32 recording remains in `read_items`.
     pub fn new_for_native_layout_guest(original_source: ZkEENonDeterminismSource) -> Self {
         Self {
             guest_reads_native_responses: true,
             ..Self::new(original_source)
         }
+    }
+
+    /// Query ID and first tape word for each query in the RV64 recording.
+    pub fn query_word_offsets(&self) -> &[(u32, usize)] {
+        &self.query_word_offsets
     }
 
     /// The advice words of a guest of [`Self::new_for_native_layout_guest`]
@@ -724,16 +727,18 @@ impl IOOracle for ReadWitnessSource {
         let inner = self.original_source.raw_query(query_type, input)?;
         // First add the length of the iterator.
         let len = inner.len();
-        // Len is multiplied by 2 to account for 32/64-bit mismatch
-        let len_u32 = u32::try_from(len.checked_mul(2).expect("response length overflow"))
-            .expect("iterator length does not fit into u32");
         if self.guest_reads_native_responses {
-            self.packed_read_items.borrow_mut().push(len_u32.into());
+            self.query_word_offsets
+                .push((query_type, self.packed_read_items.borrow().len()));
+            self.packed_read_items.borrow_mut().push(len as u64);
             let packed_read_items = Rc::clone(&self.packed_read_items);
             return Ok(Box::new(inner.inspect(move |v| {
                 packed_read_items.borrow_mut().push(*v as u64);
             })));
         }
+        // Len is multiplied by 2 to account for 32/64-bit mismatch
+        let len_u32 = u32::try_from(len.checked_mul(2).expect("response length overflow"))
+            .expect("iterator length does not fit into u32");
         self.read_items.borrow_mut().push(len_u32);
         let read_items = Rc::clone(&self.read_items);
         let wrapped: Self::RawIterator<'a> = Box::new(inner.inspect(move |v| {
@@ -757,6 +762,10 @@ impl MemoryOracle for ReadWitnessSource {
             ));
         }
         self.original_source.send_query(query_id, input_word)?;
+        if self.guest_reads_native_responses {
+            self.query_word_offsets
+                .push((query_id, self.packed_read_items.borrow().len()));
+        }
         let guest_run_response = core::mem::take(&mut self.original_source.guest_run_response);
         if !self.guest_reads_native_responses {
             self.read_items.borrow_mut().extend(guest_run_response);
@@ -772,6 +781,38 @@ impl MemoryOracle for ReadWitnessSource {
             self.read_items.borrow_mut().push(word);
         }
         Ok(word)
+    }
+
+    fn read_response_len(&mut self) -> Result<usize, InternalError> {
+        if self.guest_reads_native_responses {
+            let len = self.original_source.read_response_len()?;
+            self.packed_read_items.borrow_mut().push(len as u64);
+            Ok(len)
+        } else {
+            let count = self.read_word()? as usize;
+            let scale = core::mem::size_of::<usize>() / 4;
+            if !count.is_multiple_of(scale) {
+                return Err(internal_error!("invalid native response length"));
+            }
+            Ok(count / scale)
+        }
+    }
+
+    fn read_modexp_lengths(&mut self) -> Result<(usize, usize), InternalError> {
+        let (q, r) = self.original_source.read_modexp_lengths()?;
+        if self.guest_reads_native_responses {
+            if (q | r) & 1 != 0 {
+                return Err(internal_error!(
+                    "native ModExp responder returned a partial limb"
+                ));
+            }
+            self.packed_read_items
+                .borrow_mut()
+                .extend([(q / 2) as u64, (r / 2) as u64]);
+        } else if self.records_reads() {
+            self.read_items.borrow_mut().extend([q as u32, r as u32]);
+        }
+        Ok((q, r))
     }
 
     fn read_u64(&mut self) -> Result<u64, InternalError> {
@@ -1148,8 +1189,28 @@ mod tests {
         assert_eq!(response.len(), 2);
         assert_eq!(
             *source.get_packed_read_items().borrow(),
-            vec![4, 0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00]
+            vec![2, 0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00]
         );
+    }
+
+    #[test]
+    fn rv64_modexp_records_each_limb_count_in_one_word() {
+        let mut oracle = ZkEENonDeterminismSource::new(RunMode::NativeRunSavingForRiscV);
+        oracle.add_external_processor(REPRESENTATION);
+        let mut source = ReadWitnessSource::new_for_native_layout_guest(oracle);
+        let mut words = [0u8; 32];
+        words[..4].copy_from_slice(&2u32.to_le_bytes());
+        words[4..8].copy_from_slice(&4u32.to_le_bytes());
+        let response = Bytes32::from_array(words);
+        source
+            .send_query(REPRESENTATION_QUERY_ID, &response as *const _ as usize)
+            .unwrap();
+        assert_eq!(source.read_modexp_lengths().unwrap(), (2, 4));
+        for _ in 0..3 {
+            assert_eq!(source.read_u64().unwrap(), 0);
+        }
+        source.finish_query().unwrap();
+        assert_eq!(&*source.get_packed_read_items().borrow(), &[1, 2, 0, 0, 0]);
     }
 
     #[test]

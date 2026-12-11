@@ -206,7 +206,19 @@ fn bn254_pairing_check_inner<A: Allocator + Clone, O: IOOracle>(
         return Ok(result.0.is_one());
     };
     debug_assert!(prepared.len() == pairs.len() && evaluations.len() == pairs.len());
-    let normalized = || evaluations.iter().zip(prepared.iter());
+    // The Miller loop of the pairs, started at the residue witness or at one: `crypto`
+    // computes it, or with its `randomized_field_arithmetic` checks the accumulators of the
+    // prover instead (one check for both claims)
+    let claim = curve_hints::bn254_pairing_residue_witness(oracle, &pairs);
+    let mut miller_loop = |initial| {
+        crypto::hints::bn254_miller_loop_normalized(
+            &mut super::field_ops::CryptoHintsOracle(&mut *oracle),
+            initial,
+            &pairs,
+            &evaluations,
+            &prepared,
+        )
+    };
     // The residue witness check in place of the final exponentiation (Novakovic, Eagen, "On
     // Proving Pairings", https://eprint.iacr.org/2024/640; soundness in the documentation of
     // `crypto::oracle_common::residue_witness`): the Miller loop started at `d` gives `d^(6x+2) f`, the rest
@@ -214,9 +226,9 @@ fn bn254_pairing_check_inner<A: Allocator + Clone, O: IOOracle>(
     // identity must come with a witness that passes the check (a failed check is a broken
     // prover and panics), and a claimed non-identity is settled by the exact final
     // exponentiation, which finds an identity all the same.
-    match curve_hints::bn254_pairing_residue_witness(oracle, &pairs) {
+    match claim {
         curve_hints::PairingClaim::Identity { c, d, s } => {
-            let l = Bn254::multi_miller_loop_normalized(Some((&d, &c)), normalized());
+            let l = miller_loop(Some((&d, &c)));
             assert!(
                 crypto::oracle_common::residue_witness::bn254::check(&l, &d, &s),
                 "the residue witness of the pairing claimed to be the identity is wrong"
@@ -224,7 +236,7 @@ fn bn254_pairing_check_inner<A: Allocator + Clone, O: IOOracle>(
             Ok(true)
         }
         curve_hints::PairingClaim::NotIdentity { f_inverse } => {
-            let miller_loop = Bn254::multi_miller_loop_normalized(None, normalized());
+            let miller_loop = miller_loop(None);
             let result = Bn254::final_exponentiation_with_inverse(&miller_loop, |f| {
                 curve_hints::checked_inverse(f, f_inverse)
             })

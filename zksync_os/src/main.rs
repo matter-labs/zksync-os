@@ -31,8 +31,7 @@ mod csr {
                 }
                 airbender::rt::sys::read_word() as usize
             }
-            // An advice word of the RV64 machine carries 64 bits, and the oracle of the guest
-            // takes all of it or its low half (`PackedWordChannelOracle`).
+            // RV64 query and response words use the full register.
             #[cfg(all(feature = "external-rv64-runtime", target_arch = "riscv64"))]
             {
                 read_word64() as usize
@@ -41,6 +40,9 @@ mod csr {
         #[inline(always)]
         #[allow(clippy::unit_arg)]
         fn csr_write_impl(value: usize) {
+            #[cfg(all(feature = "external-rv64-runtime", target_arch = "riscv64"))]
+            write_word(value);
+            #[cfg(not(all(feature = "external-rv64-runtime", target_arch = "riscv64")))]
             core::hint::black_box(write_word(value as u32))
         }
     }

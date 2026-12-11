@@ -64,7 +64,7 @@ impl<'o, O: IOOracle> PreimagesOracle for OracleProxy<'o, O> {
         key: &[u8; 32],
         interner: &'_ mut I,
     ) -> Result<&'a [u8], ()> {
-        let key = Bytes32::from_array(*key);
+        let key = Bytes32::from_array_ref(key);
         // first length
         let expected_bytes = MptPreimageByteLenQuery::get(self.0, &key).map_err(|_| ())?;
         let words_buffer_size = (expected_bytes as usize).next_multiple_of(USIZE_SIZE) / USIZE_SIZE;

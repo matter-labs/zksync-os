@@ -1,11 +1,16 @@
 use basic_system::system_functions::modexp::MODEXP_ADVICE_QUERY_ID;
 use oracle_provider::{respond_to_every_target, OracleQueryProcessor, RunMode};
 use zk_ee::oracle::memory_io::host::{QuerierMemory, ReadQueryInput, WriteQueryOutput};
-use zk_ee::oracle::query_ids::{U256_DIV_REM_ADVICE_QUERY_ID, U256_WIDE_DIV_REM_ADVICE_QUERY_ID};
+use zk_ee::oracle::query_ids::{
+    U256_DIV_REM_ADVICE_QUERY_ID, U256_WIDE_DIV_REM_ADVICE_QUERY_ID,
+    U256_WIDE_DIV_REM_SIZED_ADVICE_QUERY_ID,
+};
 
-/// Serves the U256 division advice (`u256_advice::U256DivRemAdviceQuery` and
-/// `U256WideDivRemAdviceQuery`): the operands are read through the input word, from the guest memory or
-/// from this process alike, and the answer is the quotient.
+/// Serves the U256 division advice (`u256_advice::U256DivRemAdviceQuery`,
+/// `U256WideDivRemAdviceQuery` and `U256WideDivRemSizedAdviceQuery`): the operands are read through
+/// the input word, from the guest memory or from this process alike, and the answer is the quotient
+/// (for the sized query after one word for its length: zero and the low half when the high half is
+/// zero, one and both halves otherwise).
 fn process_u256_advice_query(
     query_id: u32,
     input_word: usize,
@@ -21,19 +26,33 @@ fn process_u256_advice_query(
             ruint::algorithms::div(&mut quotient, &mut limbs(&divisor));
             u256::U256::from_limbs(quotient).write_output(&mut response);
         }
-        U256_WIDE_DIV_REM_ADVICE_QUERY_ID => {
-            let (dividend_lo, dividend_hi, divisor) =
+        U256_WIDE_DIV_REM_ADVICE_QUERY_ID | U256_WIDE_DIV_REM_SIZED_ADVICE_QUERY_ID => {
+            // the sized query has its operands in one block, the divisor first
+            let sized = query_id == U256_WIDE_DIV_REM_SIZED_ADVICE_QUERY_ID;
+            let (dividend_lo, dividend_hi, divisor) = if sized {
+                let [divisor, dividend_lo, dividend_hi] =
+                    <[u256::U256; 3]>::read_input(memory, input_word)
+                        .expect("must read the sized wide div_rem operands");
+                (dividend_lo, dividend_hi, divisor)
+            } else {
                 <(u256::U256, u256::U256, u256::U256)>::read_input(memory, input_word)
-                    .expect("must read the wide div_rem operands");
+                    .expect("must read the wide div_rem operands")
+            };
             let mut quotient = [0u64; 8];
             quotient[..4].copy_from_slice(&limbs(&dividend_lo));
             quotient[4..].copy_from_slice(&limbs(&dividend_hi));
             ruint::algorithms::div(&mut quotient, &mut limbs(&divisor));
-            (
-                u256::U256::from_limbs(quotient[..4].try_into().unwrap()),
-                u256::U256::from_limbs(quotient[4..].try_into().unwrap()),
-            )
-                .write_output(&mut response);
+            let low = u256::U256::from_limbs(quotient[..4].try_into().unwrap());
+            let high = u256::U256::from_limbs(quotient[4..].try_into().unwrap());
+            if !sized {
+                (low, high).write_output(&mut response);
+            } else if high.is_zero() {
+                false.write_output(&mut response);
+                low.write_output(&mut response);
+            } else {
+                true.write_output(&mut response);
+                (low, high).write_output(&mut response);
+            }
         }
         _ => unreachable!("not a U256 advice query: 0x{query_id:08x}"),
     }
@@ -93,10 +112,11 @@ fn process_arithmetic_query_for(
     }
 }
 
-const ARITHMETIC_QUERY_IDS: [u32; 3] = [
+const ARITHMETIC_QUERY_IDS: [u32; 4] = [
     MODEXP_ADVICE_QUERY_ID,
     U256_DIV_REM_ADVICE_QUERY_ID,
     U256_WIDE_DIV_REM_ADVICE_QUERY_ID,
+    U256_WIDE_DIV_REM_SIZED_ADVICE_QUERY_ID,
 ];
 
 /// Serves the arithmetic advice of a querier in the simulated RISC-V machine.
@@ -165,7 +185,7 @@ mod tests {
 
     use crate::test_utils::TestMemorySource;
     use basic_system::system_functions::u256_advice::{
-        U256DivRemAdviceQuery, U256WideDivRemAdviceQuery,
+        U256DivRemAdviceQuery, U256WideDivRemAdviceQuery, U256WideDivRemSizedAdviceQuery,
     };
     use crypto::modexp::{ModExpAdviceParams, ModExpAdviceParams64};
     use oracle_provider::{GuestMemory, ZkEENonDeterminismSource};
@@ -430,6 +450,65 @@ mod tests {
         .unwrap();
         assert_eq!(*q_lo.as_limbs(), [u64::MAX, u64::MAX, 0, 0]);
         assert_eq!(*q_hi.as_limbs(), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn u256_wide_div_rem_sized_quotient() {
+        use core::mem::MaybeUninit;
+
+        // 2^256 / (2^128 + 1): q = 2^128 - 1, announced as one word; the operands are one block
+        let block = [
+            u256::U256::from_limbs([1, 0, 1, 0]),
+            u256::U256::from_limbs([0, 0, 0, 0]),
+            u256::U256::from_limbs([1, 0, 0, 0]),
+        ];
+        let mut oracle = native_oracle();
+        assert!(!U256WideDivRemSizedAdviceQuery::ask(&mut oracle, &block));
+        let mut quotient = MaybeUninit::uninit();
+        let quotient = U256WideDivRemSizedAdviceQuery::one_word(&mut oracle, &mut quotient);
+        assert_eq!(*quotient.as_limbs(), [u64::MAX, u64::MAX, 0, 0]);
+
+        // 2^256 * 7 / 2: the quotient has 258 bits, announced as two words
+        let block = [
+            u256::U256::from_limbs([2, 0, 0, 0]),
+            u256::U256::from_limbs([0, 0, 0, 0]),
+            u256::U256::from_limbs([7, 0, 0, 0]),
+        ];
+        assert!(U256WideDivRemSizedAdviceQuery::ask(&mut oracle, &block));
+        let (low, high) = U256WideDivRemSizedAdviceQuery::two_words(&mut oracle);
+        assert_eq!(*low.as_limbs(), [0, 0, 0, 1 << 63]);
+        assert_eq!(*high.as_limbs(), [3, 0, 0, 0]);
+    }
+
+    #[test]
+    fn u256_wide_div_rem_sized_quotient_from_guest_memory() {
+        // the same divisions with the block [divisor, lo, hi] at 0x100 of a 32-bit guest: the
+        // input word is its address, and the answer is the length word and the quotient
+        let mut memory = TestMemorySource::default();
+        memory.insert_u64_words(0x100, &[1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        let response = respond(
+            &mut ArithmeticQuery,
+            U256_WIDE_DIV_REM_SIZED_ADVICE_QUERY_ID,
+            0x100,
+            &GuestMemory(&memory),
+        );
+        let mut expected = vec![0];
+        expected.extend([u32::MAX; 4]);
+        expected.extend([0; 4]);
+        assert_eq!(response, expected);
+
+        let mut memory = TestMemorySource::default();
+        memory.insert_u64_words(0x100, &[2, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0]);
+        let response = respond(
+            &mut ArithmeticQuery,
+            U256_WIDE_DIV_REM_SIZED_ADVICE_QUERY_ID,
+            0x100,
+            &GuestMemory(&memory),
+        );
+        let mut expected = vec![1];
+        expected.extend([0, 0, 0, 0, 0, 0, 0, 1 << 31]);
+        expected.extend([3, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(response, expected);
     }
 
     #[test]

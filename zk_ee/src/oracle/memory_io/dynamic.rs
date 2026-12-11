@@ -13,11 +13,8 @@ pub(crate) const U32_WORDS_PER_USIZE: usize = size_of::<usize>() / size_of::<u32
 
 /// A destination for a dynamically sized response of `usize` words.
 ///
-/// The oracle first claims the length of the response in `u32` words, the unit of the wire, so that a
-/// response is the same sequence of words on every target (a native run records exactly the words the
-/// proving target reads). The claim must be a whole number of `usize` words, and fit into the destination,
-/// which may be longer than the response; the oracle then writes that many words to the beginning of the
-/// destination.
+/// The transport decodes its wire length to a count of native words. The
+/// payload must fit the destination, which may have additional capacity.
 pub trait DynamicDestination {
     /// Receives the response, and returns the number of `usize` words written.
     fn receive<O: MemoryOracle>(self, oracle: &mut O) -> Result<usize, InternalError>;
@@ -30,14 +27,7 @@ pub(crate) fn read_claimed_len<O: MemoryOracle>(
     oracle: &mut O,
     capacity: usize,
 ) -> Result<usize, InternalError> {
-    let claimed_u32_words = oracle.read_word()? as usize;
-    // always true on the proving target, where a `usize` is one `u32` word
-    if !claimed_u32_words.is_multiple_of(U32_WORDS_PER_USIZE) {
-        return Err(internal_error!(
-            "oracle response is not a whole number of usize words"
-        ));
-    }
-    let len = claimed_u32_words / U32_WORDS_PER_USIZE;
+    let len = oracle.read_response_len()?;
     if len > capacity {
         return Err(internal_error!(
             "oracle response is longer than the destination"

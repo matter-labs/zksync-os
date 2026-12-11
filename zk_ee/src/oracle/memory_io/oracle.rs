@@ -50,6 +50,32 @@ pub trait MemoryOracle: Sized {
         Ok(u64::from(low) | u64::from(high) << 32)
     }
 
+    /// Reads one scalar on this transport. Host and RV32 responders use u32 values.
+    #[inline(always)]
+    fn read_scalar(&mut self) -> Result<u64, InternalError> {
+        self.read_word().map(u64::from)
+    }
+
+    /// Number of native words in a dynamic response. Legacy responders count u32s.
+    #[inline(always)]
+    fn read_response_len(&mut self) -> Result<usize, InternalError> {
+        let count = self.read_word()? as usize;
+        let scale = super::dynamic::U32_WORDS_PER_USIZE;
+        if !count.is_multiple_of(scale) {
+            return Err(internal_error!(
+                "oracle response is not a whole number of usize words"
+            ));
+        }
+        Ok(count / scale)
+    }
+
+    /// Return ModExp sizes in u32s for the destination layout.
+    #[inline(always)]
+    fn read_modexp_lengths(&mut self) -> Result<(usize, usize), InternalError> {
+        let lengths = self.read_u64()?;
+        Ok((lengths as u32 as usize, (lengths >> 32) as usize))
+    }
+
     /// Writes the next `num_words` response words to `dst`, in order. This is the memcpy-like primitive:
     /// "write the next `u32` to the next aligned address", repeated.
     ///
@@ -105,7 +131,7 @@ pub trait MemoryOracle: Sized {
     /// Reads a short value.
     #[inline(always)]
     fn read_short<T: ShortDeserializable>(&mut self) -> Result<T, InternalError> {
-        T::from_short_word(self.read_word()?)
+        T::from_advice_word(self.read_scalar()?)
     }
 
     /// Writes the next `size_of::<T>()` bytes of the response to `dst`, memcpy-like, without validating

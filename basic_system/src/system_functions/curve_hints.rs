@@ -431,10 +431,10 @@ impl<O: IOOracle> crypto::affine_glv::Divider<crypto::bn254::Fq> for Bn254FqDivi
         // quotient * denominator == numerator: the denominator is not zero (the caller's
         // obligation), so the quotient is the only element that passes. The fraction is ours
         // to overwrite.
-        let [numerator, denominator] = fraction;
-        *denominator *= &*quotient;
-        *denominator -= &*numerator;
-        assert!(denominator.is_zero(), "the field division hint is wrong");
+        assert!(
+            crypto::affine_glv::QuotientCheck::is_quotient_of(&*quotient, fraction),
+            "the field division hint is wrong"
+        );
         quotient
     }
 }
@@ -466,10 +466,10 @@ impl<O: IOOracle> crypto::affine_glv::Divider<crypto::bls12_381::Fq> for Bls1238
             quotient,
         );
         // as for bn254: the only element that passes is the quotient
-        let [numerator, denominator] = fraction;
-        *denominator *= &*quotient;
-        *denominator -= &*numerator;
-        assert!(denominator.is_zero(), "the field division hint is wrong");
+        assert!(
+            crypto::affine_glv::QuotientCheck::is_quotient_of(&*quotient, fraction),
+            "the field division hint is wrong"
+        );
         quotient
     }
 }
@@ -591,7 +591,7 @@ pub struct G2SlopeHints<'a, O: MemoryOracle> {
 }
 
 /// Oracle words of one `Fq2` hint: two elements of 4 limbs
-const FQ2_HINT_WORDS: usize = 2 * 2 * 4;
+const FQ2_HINT_WORDS: usize = 2 * 4;
 
 /// Oracle words of the whole answer: two flags and the slopes
 const G2_HINT_WORDS: usize = 2
@@ -639,18 +639,37 @@ impl<'a, O: MemoryOracle> G2SlopeHints<'a, O> {
         })
     }
 
-    fn skip(&mut self, words: usize) {
-        self.remaining_words -= words;
-        for _ in 0..words {
+    fn skip(&mut self, limbs: usize) {
+        self.remaining_words -= limbs;
+        for _ in 0..limbs {
             self.oracle
-                .read_word()
-                .expect("the hint response has the words of the chain");
+                .read_u64()
+                .expect("the hint contains the skipped field limb");
         }
+    }
+
+    fn skip_flag(&mut self) {
+        self.oracle
+            .read_short::<bool>()
+            .expect("the hint contains the skipped chain flag");
+        self.remaining_words -= 1;
     }
 }
 
 impl<O: MemoryOracle> Drop for G2SlopeHints<'_, O> {
     fn drop(&mut self) {
+        // Keep flags separate even when the caller abandons both chains.
+        const LINE_WORDS: usize =
+            1 + crypto::bn254::curves::g2_affine::LINE_DIVISIONS * FQ2_HINT_WORDS;
+        if self.remaining_words == G2_HINT_WORDS {
+            self.skip_flag();
+        }
+        if self.remaining_words > LINE_WORDS {
+            self.skip(self.remaining_words - LINE_WORDS);
+        }
+        if self.remaining_words == LINE_WORDS {
+            self.skip_flag();
+        }
         self.skip(self.remaining_words);
         self.oracle
             .finish_query()

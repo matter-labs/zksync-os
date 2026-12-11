@@ -36,6 +36,8 @@ error_origins = []
 detailed_errors = []
 prevrandao = []
 delegation = ["u256/delegation"]
+# The RV64 Binbender guest: with `target_arch = "riscv64"` it sets `cfg(proving_target)`
+binbender-guest = ["crypto/binbender_guest"]
 # Selects the BPO2 blob-count schedule; default is base-Osaka.
 fusaka-bpo-2 = []
 

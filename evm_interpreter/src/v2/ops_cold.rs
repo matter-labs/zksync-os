@@ -31,7 +31,7 @@ use crate::interpreter::{CallScheme, EVMCallRequest};
 use crate::native_resource_constants::*;
 use crate::{ExitCode, InstructionResult, PendingOsRequest, MAX_INITCODE_SIZE, THIS_EE_TYPE};
 
-#[cfg(not(target_arch = "riscv32"))]
+#[cfg(not(proving_target))]
 use zk_ee::system::tracer::evm_tracer::EvmTracer;
 
 /// Address derivation and other helpers shared with the first interpreter
@@ -202,25 +202,27 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         S::IO: IOSubsystemExt,
     {
         charge_step(&mut self.resources, gas_constants::MID, MULMOD_NATIVE_COST)?;
-        let ((op1, op2), op3) = self.stack.pop_2_mut_and_peek()?;
-        if op3.is_zero() {
+        // the modulus (which stays, and receives the result), the second factor, the first
+        let slots = self.stack.pop_2_and_peek_block()?;
+        if slots[0].is_zero() {
             return Ok(());
         }
         // modulus = 1: the result is 0
-        if op3.is_one() {
-            U256::write_zero(op3);
+        if slots[0].is_one() {
+            U256::write_zero(&mut slots[0]);
             return Ok(());
         }
         // modulus = 2^256 - 1: no wide division needed
-        if op3.is_max() {
+        if slots[0].is_max() {
+            let [op3, op2, op1] = slots;
             // the popped slot of op1 holds the low half of the product in place
             let mut product_hi = op1.clone();
             op1.widening_mul_assign_into(&mut product_hi, op2);
             reduce_mod_max(op1, &product_hi, op3);
             return Ok(());
         }
-        // the modulus slot (op3) receives the result; op1 is scratch
-        S::SystemFunctionsExt::u256_mulmod_nonzero_modulus(op1, op2, op3, env.system.io.oracle());
+        // the slots of the factors are scratch: the product is formed over them
+        S::SystemFunctionsExt::u256_mulmod_nonzero_modulus_in_slots(slots, env.system.io.oracle());
         Ok(())
     }
 
@@ -966,7 +968,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
             )
             .map_err(wrap_error!())
             .map_err(subsystem_error_exit)?;
-        #[cfg(not(target_arch = "riscv32"))]
+        #[cfg(not(proving_target))]
         {
             env.tracer.evm_tracer().on_selfdestruct(
                 beneficiary,
@@ -974,7 +976,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
                 &super::FrameView::from_hot(&*self, cold, &*env.system),
             );
         }
-        #[cfg(target_arch = "riscv32")]
+        #[cfg(proving_target)]
         let _ = amount_transferred;
         Err(ExitCode::SelfDestruct)
     }

@@ -35,7 +35,7 @@ use crate::{
     THIS_EE_TYPE,
 };
 
-#[cfg(not(target_arch = "riscv32"))]
+#[cfg(not(proving_target))]
 use super::FrameView;
 
 impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
@@ -56,7 +56,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
             .exit_code
             .take()
             .ok_or(internal_error!("interpreter stopped without an exit code"))?;
-        #[cfg(not(target_arch = "riscv32"))]
+        #[cfg(not(proving_target))]
         system_log!(
             env.system,
             "Instructions executed = {}\nFinal instruction result = {:?}\n",
@@ -117,7 +117,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
     where
         S::IO: IOSubsystemExt,
     {
-        #[cfg(target_arch = "riscv32")]
+        #[cfg(proving_target)]
         let _ = &tracer;
         let mut return_values = ReturnValues::empty();
         match exit_code {
@@ -136,7 +136,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                 self.hot.resources.exhaust_ergs();
                 return_values.returndata = &[];
             }
-            #[cfg(not(target_arch = "riscv32"))]
+            #[cfg(not(proving_target))]
             tracer.evm_tracer().on_opcode_error(
                 &evm_error,
                 &FrameView::from_parts(&self.hot, &self.cold, &*system),
@@ -175,7 +175,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                             "Successfully deployed contract at {:?} \n",
                             self.cold.address
                         );
-                        #[cfg(not(target_arch = "riscv32"))]
+                        #[cfg(not(proving_target))]
                         tracer.on_bytecode_change(
                             THIS_EE_TYPE,
                             self.cold.address,
@@ -183,7 +183,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                             internal_bytecode_hash,
                             observable_bytecode_len,
                         );
-                        #[cfg(target_arch = "riscv32")]
+                        #[cfg(proving_target)]
                         let _ = (
                             actual_deployed_bytecode,
                             internal_bytecode_hash,
@@ -202,12 +202,12 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
 
             if let Some(error) = error_after_constructor {
                 self.hot.resources.exhaust_ergs();
-                #[cfg(not(target_arch = "riscv32"))]
+                #[cfg(not(proving_target))]
                 tracer.evm_tracer().on_opcode_error(
                     &error,
                     &FrameView::from_parts(&self.hot, &self.cold, &*system),
                 );
-                #[cfg(target_arch = "riscv32")]
+                #[cfg(proving_target)]
                 let _ = error;
                 CallResult::Failed {
                     return_values: ReturnValues::empty(),

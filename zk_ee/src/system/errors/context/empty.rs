@@ -1,4 +1,4 @@
-#![cfg(target_arch = "riscv32")]
+#![cfg(proving_target)]
 
 use super::{
     element::{NamedContextElement, ValueVisibility},

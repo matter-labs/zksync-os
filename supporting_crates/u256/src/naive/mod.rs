@@ -240,6 +240,27 @@ impl U256 {
         high.as_limbs_mut().copy_from_slice(&t.as_limbs()[4..8]);
     }
 
+    /// `a * b` written to `product`, the low half first
+    #[inline(always)]
+    pub fn widening_mul_into<'a>(
+        a: &Self,
+        b: &Self,
+        product: &'a mut core::mem::MaybeUninit<[Self; 2]>,
+    ) -> &'a mut [Self; 2] {
+        let product = product.write([a.clone(), a.clone()]);
+        let (low, high) = product.split_at_mut(1);
+        low[0].widening_mul_assign_into(&mut high[0], b);
+        product
+    }
+
+    /// `pair[0] * pair[1]` written over the two factors, the low half first
+    #[inline(always)]
+    pub fn widening_mul_in_place(pair: &mut [Self; 2]) {
+        let rhs = pair[1].clone();
+        let (low, high) = pair.split_at_mut(1);
+        low[0].widening_mul_assign_into(&mut high[0], &rhs);
+    }
+
     /// `self = (self * rhs) mod 2^256`; returns whether the full product did not fit
     /// (the high half is non-zero).
     #[inline(always)]

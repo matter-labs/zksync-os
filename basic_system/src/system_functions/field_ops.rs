@@ -334,6 +334,21 @@ impl<O: MemoryOracle> crypto::hints::MemoryOracle for CryptoHintsOracle<'_, O> {
     }
 
     #[inline(always)]
+    fn read_flag(&mut self) -> Result<bool, HintError> {
+        self.0
+            .read_scalar()
+            .map(|word| word != 0)
+            .map_err(|_| HintError("missing flag"))
+    }
+
+    #[inline(always)]
+    fn read_modexp_lengths(&mut self) -> Result<(usize, usize), HintError> {
+        self.0
+            .read_modexp_lengths()
+            .map_err(|_| HintError("invalid ModExp lengths"))
+    }
+
+    #[inline(always)]
     fn read_u64(&mut self) -> Result<u64, HintError> {
         self.0
             .read_u64()

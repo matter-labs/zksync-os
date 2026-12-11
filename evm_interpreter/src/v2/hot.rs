@@ -189,6 +189,15 @@ impl StackTop {
             .map(|(a, b)| unsafe { (&mut *a, &mut *b) })
     }
 
+    /// Pops two values and returns them with the value below, which stays on the stack, as the
+    /// block they are in memory: `[the new top, the second popped, the first popped]`
+    #[inline(always)]
+    pub fn pop_2_and_peek_block(&mut self) -> Result<&mut [U256; 3], ExitCode> {
+        // SAFETY: three initialized slots of the stack, adjacent from the lowest (the new top) up
+        self.pop_2_and_peek_ptr()
+            .map(|(_, _, lowest)| unsafe { &mut *lowest.cast::<[U256; 3]>() })
+    }
+
     #[inline(always)]
     pub fn pop_2_mut_and_peek(&mut self) -> Result<((&mut U256, &mut U256), &mut U256), ExitCode> {
         // SAFETY: three distinct initialized slots of the stack
@@ -345,7 +354,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
 
     /// The opcode at `ip`, advancing past it; `STOP` past the end of the code (the pointer
     /// still advances, as the frame's instruction pointer used to)
-    #[cfg(target_arch = "riscv32")]
+    #[cfg(proving_target)]
     #[inline(always)]
     pub fn fetch_and_advance(&mut self) -> u8 {
         self.ip = self.ip.wrapping_add(1);
@@ -363,7 +372,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
     }
 
     /// The opcode at `ip` (for the host tracer, which sees the frame before the step)
-    #[cfg(not(target_arch = "riscv32"))]
+    #[cfg(not(proving_target))]
     #[inline(always)]
     pub fn peek(&self) -> u8 {
         if self.ip < self.code_end {

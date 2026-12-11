@@ -16,7 +16,8 @@
 //!   instruction and there is no branch predictor, so threaded (tail-call) dispatch has no
 //!   advantage over a loop and would pay a prologue per instruction. The gain of the threaded
 //!   designs, hot state in registers, is what `Hot` gives the loop.
-//! - Tracer hooks, the instruction counter and opcode logging are compiled out on `riscv32`;
+//! - Tracer hooks, the instruction counter and opcode logging are compiled out on the proving
+//!   target (`cfg(proving_target)`, set by the build script);
 //!   the `Env` of a run has no tracer field there at all.
 
 use core::ops::Range;
@@ -40,7 +41,7 @@ use crate::{BytecodePreprocessingData, ExitCode, PendingOsRequest};
 /// A tracer call: compiled out on the proving target, where the tracer is always the no-op one.
 macro_rules! trace {
     ($env:expr, |$t:ident| $call:expr) => {
-        #[cfg(not(target_arch = "riscv32"))]
+        #[cfg(not(proving_target))]
         {
             let $t = &mut *$env.tracer;
             $call;
@@ -135,12 +136,12 @@ pub struct Interpreter<'a, S: EthereumLikeTypes> {
 pub(crate) struct Env<'a, S: EthereumLikeTypes, T: Tracer<S>> {
     pub system: &'a mut System<S>,
     pub hooks: &'a mut HooksStorage<S, S::Allocator>,
-    #[cfg(not(target_arch = "riscv32"))]
+    #[cfg(not(proving_target))]
     pub tracer: &'a mut T,
     /// Instructions executed by the run, for the log
-    #[cfg(not(target_arch = "riscv32"))]
+    #[cfg(not(proving_target))]
     pub cycles: usize,
-    #[cfg(target_arch = "riscv32")]
+    #[cfg(proving_target)]
     _tracer: core::marker::PhantomData<&'a mut T>,
 }
 
@@ -151,16 +152,16 @@ impl<'a, S: EthereumLikeTypes, T: Tracer<S>> Env<'a, S, T> {
         hooks: &'a mut HooksStorage<S, S::Allocator>,
         tracer: &'a mut T,
     ) -> Self {
-        #[cfg(target_arch = "riscv32")]
+        #[cfg(proving_target)]
         let _ = tracer;
         Self {
             system,
             hooks,
-            #[cfg(not(target_arch = "riscv32"))]
+            #[cfg(not(proving_target))]
             tracer,
-            #[cfg(not(target_arch = "riscv32"))]
+            #[cfg(not(proving_target))]
             cycles: 0,
-            #[cfg(target_arch = "riscv32")]
+            #[cfg(proving_target)]
             _tracer: core::marker::PhantomData,
         }
     }

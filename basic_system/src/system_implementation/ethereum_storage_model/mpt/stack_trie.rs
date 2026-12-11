@@ -20,6 +20,7 @@ use super::*;
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 use crypto::MiniDigest;
+use zk_ee::utils::Bytes32;
 
 /// Trie key: 64 nibbles of a 32-byte hash, packed as 8 big-endian words so the derived
 /// lexicographic order matches the byte order and common prefixes are found word-wise.
@@ -30,9 +31,12 @@ impl TrieKey {
     pub const NUM_NIBBLES: usize = 64;
 
     pub fn from_hash(hash: &[u8; 32]) -> Self {
+        // the hash read as four aligned words, each reversed into two big-endian halves
+        let limbs = crypto::byte_order64::le_bytes_to_le_words::<4, 32>(hash);
         let mut words = [0u32; 8];
-        for (word, chunk) in words.iter_mut().zip(hash.as_chunks::<4>().0.iter()) {
-            *word = u32::from_be_bytes(*chunk);
+        for (pair, limb) in words.as_chunks_mut::<2>().0.iter_mut().zip(limbs) {
+            let reversed = crypto::byte_order64::bswap64(limb);
+            *pair = [(reversed >> 32) as u32, reversed as u32];
         }
         Self(words)
     }
@@ -507,15 +511,13 @@ fn resolve_child<'a>(
             return Err(());
         }
         let hash: &[u8; 32] = key[1..].try_into().map_err(|_| ())?;
-        let raw = preimages_oracle.provide_preimage(hash, interner)?;
+        // the hash sits at any address inside the parent's encoding: it is read into aligned
+        // words once, for the query and for the comparison (a word-wise one)
+        let hash = Bytes32::from_array_ref(hash);
+        let raw = preimages_oracle.provide_preimage(hash.as_u8_array_ref(), interner)?;
         hasher.update(raw);
         let recomputed = hasher.finalize_reset();
-        // branchless byte loop: a slice comparison ends up as a `memcmp` call
-        let mut diff = 0u8;
-        for (a, b) in recomputed.iter().zip(hash.iter()) {
-            diff |= a ^ b;
-        }
-        if diff != 0 {
+        if Bytes32::from_array_ref(&recomputed) != hash {
             return Err(());
         }
 

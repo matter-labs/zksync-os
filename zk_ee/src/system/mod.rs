@@ -424,17 +424,12 @@ fn receive_tx_words<O: crate::oracle::memory_io::MemoryOracle, A: Allocator>(
     buffer: &mut UsizeAlignedByteBox<A>,
     len_bytes: usize,
 ) -> Result<(), NextTxSubsystemError> {
-    use crate::oracle::memory_io::{write_usize_words, U32_WORDS_PER_USIZE};
+    use crate::oracle::memory_io::write_usize_words;
     use crate::utils::USIZE_SIZE;
 
     oracle.send_query(TX_DATA_WORDS_QUERY_ID, 0)?;
     let received = buffer.init_words(|words| {
-        let claimed_u32_words = oracle.read_word()? as usize;
-        // always a whole number of words on the proving target, where a `usize` is one `u32` word
-        if !claimed_u32_words.is_multiple_of(U32_WORDS_PER_USIZE) {
-            return Err(internal_error!("tx data is not a whole number of usize words").into());
-        }
-        let num_words = claimed_u32_words / U32_WORDS_PER_USIZE;
+        let num_words = oracle.read_response_len()?;
         if num_words > words.len() {
             return Err(interface_error!(
                 crate::system::NextTxInterfaceError::TxWriteIteratorTooBig

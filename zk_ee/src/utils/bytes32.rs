@@ -53,6 +53,10 @@ const _: () = const {
 // Zbb `rev8`, available as `u256::byte_order::bswap32`, so comparing the two
 // `bswap32`-reversed words is likely cheaper still; this code does not do so yet.
 //
+// The RV64 guest's machine runs `rev8`, which `crypto::byte_order64::bswap64` emits (the target
+// does not enable Zbkb, so `swap_bytes()` is a shift-and-mask sequence there too): it compares
+// the two differing words as big-endian integers (`cmp_word_reversed`).
+//
 // On the host (forward mode), libc's `memcmp` is already SIMD-vectorized
 // (SSE2/AVX/NEON), so the byte path beats a word loop in pure Rust. The
 // `Ord` impl picks the right strategy via `#[cfg]`. The chunked helper is
@@ -66,7 +70,10 @@ impl Bytes32 {
     // Compiled on every target so the equivalence tests can validate it on the
     // host, but only wired into `Ord` on RV32 — non-test host builds see no
     // callers, hence the `dead_code` allow.
-    #[cfg_attr(not(target_arch = "riscv32"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(proving_target, not(target_pointer_width = "64"))),
+        allow(dead_code)
+    )]
     #[inline]
     fn cmp_word_chunked(&self, other: &Self) -> core::cmp::Ordering {
         for i in 0..BYTES32_USIZE_SIZE {
@@ -94,7 +101,33 @@ impl Bytes32 {
     }
 }
 
-#[cfg(target_arch = "riscv32")]
+impl Bytes32 {
+    /// [`Self::cmp_word_chunked`] with the differing words compared as big-endian integers:
+    /// byte-lexicographic order of the in-memory bytes. Used as the `Ord` impl of the RV64
+    /// guest, where the reversal is one `rev8` per word.
+    // Compiled on every target for the equivalence tests, as `cmp_word_chunked` is.
+    #[cfg_attr(
+        not(all(proving_target, target_pointer_width = "64")),
+        allow(dead_code)
+    )]
+    #[inline]
+    fn cmp_word_reversed(&self, other: &Self) -> core::cmp::Ordering {
+        for i in 0..BYTES32_USIZE_SIZE {
+            let a = self.inner[i];
+            let b = other.inner[i];
+            if a != b {
+                #[cfg(target_pointer_width = "64")]
+                return crypto::byte_order64::bswap64(a as u64)
+                    .cmp(&crypto::byte_order64::bswap64(b as u64));
+                #[cfg(not(target_pointer_width = "64"))]
+                return usize::from_be(a).cmp(&usize::from_be(b));
+            }
+        }
+        core::cmp::Ordering::Equal
+    }
+}
+
+#[cfg(all(proving_target, not(target_pointer_width = "64")))]
 impl Ord for Bytes32 {
     #[inline]
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
@@ -102,7 +135,15 @@ impl Ord for Bytes32 {
     }
 }
 
-#[cfg(not(target_arch = "riscv32"))]
+#[cfg(all(proving_target, target_pointer_width = "64"))]
+impl Ord for Bytes32 {
+    #[inline]
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.cmp_word_reversed(other)
+    }
+}
+
+#[cfg(not(proving_target))]
 impl Ord for Bytes32 {
     #[inline]
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
@@ -165,6 +206,26 @@ impl Bytes32 {
     #[inline(always)]
     pub fn from_array(array: [u8; 32]) -> Self {
         unsafe { core::mem::transmute_copy(&array) }
+    }
+
+    /// [`Self::from_array`] of bytes that stay where they are (inside an encoding, at any
+    /// address). On the 64-bit proving target, which has no unaligned loads, they are read as
+    /// the aligned words inside them, where the copy of the array assembles four words from 32
+    /// byte loads.
+    #[inline(always)]
+    pub fn from_array_ref(array: &[u8; 32]) -> Self {
+        #[cfg(all(proving_target, target_pointer_width = "64"))]
+        {
+            Self {
+                inner: crypto::byte_order64::le_bytes_to_le_words::<4, 32>(array)
+                    .map(|word| word as usize),
+            }
+        }
+
+        #[cfg(not(all(proving_target, target_pointer_width = "64")))]
+        {
+            Self::from_array(*array)
+        }
     }
 
     #[inline]
@@ -296,7 +357,7 @@ impl Bytes32 {
                 self.inner.swap(1, 2);
                 for el in self.inner.iter_mut() {
                     // NOTE: we are on LE
-                    *el = el.swap_bytes();
+                    *el = crypto::byte_order64::bswap64(*el as u64) as usize;
                 }
                 return;
             } else {
@@ -517,6 +578,9 @@ mod cmp_tests {
                 a,
                 b
             );
+            // and the word-reversing one of the RV64 guest
+            assert_eq!(lhs.cmp_word_reversed(&rhs), reference_cmp(&lhs, &rhs));
+            assert_eq!(rhs.cmp_word_reversed(&lhs), reference_cmp(&rhs, &lhs));
         }
     }
 
@@ -554,6 +618,7 @@ mod cmp_tests {
                 a,
                 b
             );
+            assert_eq!(lhs.cmp_word_reversed(&rhs), reference_cmp(&lhs, &rhs));
         }
     }
 }

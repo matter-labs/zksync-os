@@ -306,7 +306,7 @@ mod test {
             input[96..].copy_from_slice(&s);
             prop_assert_eq!(run(&input, true), run(&input, false));
 
-            if let Ok(key) = crypto::k256::ecdsa::SigningKey::from_bytes(&key.into()) {
+            if let Ok(key) = crypto::secp256k1::k256::ecdsa::SigningKey::from_bytes(&key.into()) {
                 let (signature, recovery_id) = key.sign_prehash_recoverable(&digest).unwrap();
                 if !recovery_id.is_x_reduced() {
                     input[63] = 27 + u8::from(recovery_id.is_y_odd());

@@ -7,7 +7,7 @@ use super::{Env, Hot, Interpreter};
 use crate::interpreter::CallScheme;
 use crate::opcodes;
 
-#[cfg(not(target_arch = "riscv32"))]
+#[cfg(not(proving_target))]
 use zk_ee::system::tracer::evm_tracer::EvmTracer;
 
 impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
@@ -26,7 +26,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
         } = self;
         let mut hot = Hot::<S>::new(holder, cold.bytecode);
         loop {
-            #[cfg(not(target_arch = "riscv32"))]
+            #[cfg(not(proving_target))]
             let opcode = {
                 let opcode = hot.peek();
                 env.tracer
@@ -39,18 +39,18 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                 hot.ip = hot.ip.wrapping_add(1);
                 opcode
             };
-            #[cfg(target_arch = "riscv32")]
+            #[cfg(proving_target)]
             let opcode = hot.fetch_and_advance();
             cycle_marker::opcode_start!();
 
             // On the proving target an instruction that stops the run breaks out of the loop
             // from its own arm, so the continuing arms jump straight back to the fetch with no
             // result value to test. The host keeps the value: its tracer sees the stopping step.
-            #[cfg(not(target_arch = "riscv32"))]
+            #[cfg(not(proving_target))]
             let result: crate::InstructionResult;
             macro_rules! arm {
                 ($e:expr) => {{
-                    #[cfg(target_arch = "riscv32")]
+                    #[cfg(proving_target)]
                     {
                         if let Err(code) = $e {
                             // Close the stopping instruction's marker before leaving the loop:
@@ -63,7 +63,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                             break;
                         }
                     }
-                    #[cfg(not(target_arch = "riscv32"))]
+                    #[cfg(not(proving_target))]
                     {
                         result = $e;
                     }
@@ -230,7 +230,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
             }
 
             cycle_marker::opcode_end!(opcodes::OPCODE_JUMPMAP[opcode as usize].unwrap_or("UNKNOWN"));
-            #[cfg(not(target_arch = "riscv32"))]
+            #[cfg(not(proving_target))]
             {
                 env.tracer
                     .evm_tracer()

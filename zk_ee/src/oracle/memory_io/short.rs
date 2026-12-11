@@ -13,6 +13,13 @@ pub trait ShortSerializable: Copy {
 
 /// A value that the oracle sends as a single response word.
 pub trait ShortDeserializable: Sized {
+    #[inline(always)]
+    fn from_advice_word(word: u64) -> Result<Self, InternalError> {
+        Self::from_short_word(
+            u32::try_from(word).map_err(|_| internal_error!("short oracle value exceeds u32"))?,
+        )
+    }
+
     /// Decodes an untrusted word, and fails if the word does not encode a value of `Self`.
     fn from_short_word(word: u32) -> Result<Self, InternalError>;
 }
@@ -25,6 +32,11 @@ impl ShortSerializable for bool {
 }
 
 impl ShortDeserializable for bool {
+    #[inline(always)]
+    fn from_advice_word(word: u64) -> Result<Self, InternalError> {
+        Ok(word != 0)
+    }
+
     /// Any non-zero word is `true`.
     #[inline(always)]
     fn from_short_word(word: u32) -> Result<Self, InternalError> {

@@ -88,19 +88,8 @@ fn send_query_words<C: WordChannel>(channel: &mut C, query_id: u32, input_word: 
     channel.write_word(input_word);
 }
 
-/// [`MemoryOracle`] over a [`WordChannel`] whose words carry 64 bits, for a 64-bit guest: the response
-/// is still a sequence of `u32` words, delivered two to a channel word wherever the querier takes two
-/// at once.
-///
-/// - [`read_word`](MemoryOracle::read_word) takes one channel word and returns its low half.
-/// - [`read_u64`](MemoryOracle::read_u64) takes one channel word, all of it: two response words, the
-///   earlier one in the low half.
-/// - [`write_words`](MemoryOracle::write_words) takes one channel word for every two response words,
-///   the earlier one in the low half, and one more for the last of an odd number, in its low half.
-///
-/// So what a channel word carries follows from the calls of the querier: the oracle side builds the
-/// words as the same computation reads its answers. The half of a channel word that a call does not
-/// use is ignored: the prover could have supplied it cleared, so nothing is to be checked.
+/// RV64 advice carries a complete scalar, a count of 64-bit words, or up to eight
+/// payload bytes. A final four-byte payload is zero-extended on the wire.
 #[cfg(target_pointer_width = "64")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PackedWordChannelOracle<C: WordChannel> {
@@ -128,7 +117,28 @@ impl<C: WordChannel> MemoryOracle for PackedWordChannelOracle<C> {
 
     #[inline(always)]
     fn read_word(&mut self) -> Result<u32, InternalError> {
-        Ok(self.channel.read_word() as u32)
+        channel_word_to_u32(self.channel.read_word())
+    }
+
+    #[inline(always)]
+    fn read_scalar(&mut self) -> Result<u64, InternalError> {
+        Ok(self.channel.read_word() as u64)
+    }
+
+    #[inline(always)]
+    fn read_response_len(&mut self) -> Result<usize, InternalError> {
+        Ok(self.channel.read_word())
+    }
+
+    #[inline(always)]
+    fn read_modexp_lengths(&mut self) -> Result<(usize, usize), InternalError> {
+        let mut next = || {
+            self.channel
+                .read_word()
+                .checked_mul(2)
+                .ok_or_else(|| internal_error!("ModExp limb count overflow"))
+        };
+        Ok((next()?, next()?))
     }
 
     #[inline(always)]
@@ -171,7 +181,7 @@ impl<C: WordChannel> MemoryOracle for PackedWordChannelOracle<C> {
             // SAFETY: the last word is within the words valid for writes
             unsafe {
                 dst.add(num_words - 1)
-                    .write(self.channel.read_word() as u32)
+                    .write(channel_word_to_u32(self.channel.read_word())?)
             };
         }
         Ok(())

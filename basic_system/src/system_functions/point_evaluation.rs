@@ -180,16 +180,20 @@ pub fn verify_kzg_proof_with_oracle<O: IOOracle>(
     let pairs = || g1.iter().zip(g2);
     // the exact final exponentiation of the loop output, conjugated for the negative seed as
     // `multi_miller_loop` conjugates it (the prover's inverse is of the conjugate)
-    let exact = |inverse: &dyn Fn(&crypto::bls12_381::Fq12) -> Option<crypto::bls12_381::Fq12>| {
-        let mut miller_loop = Bls12_381::multi_miller_loop_shared(None, pairs());
-        miller_loop.conjugate_in_place();
-        // the Miller loop of curve points never evaluates to zero
-        let gt_el = Bls12_381::final_exponentiation_with_inverse(&miller_loop, inverse)
-            .expect("the Miller loop output is invertible");
-        gt_el == <Bls12_381 as Pairing>::TargetField::ONE
-    };
+    let exact =
+        |mut miller_loop: crypto::bls12_381::Fq12,
+         inverse: &dyn Fn(&crypto::bls12_381::Fq12) -> Option<crypto::bls12_381::Fq12>| {
+            miller_loop.conjugate_in_place();
+            // the Miller loop of curve points never evaluates to zero
+            let gt_el = Bls12_381::final_exponentiation_with_inverse(&miller_loop, inverse)
+                .expect("the Miller loop output is invertible");
+            gt_el == <Bls12_381 as Pairing>::TargetField::ONE
+        };
     let Some(oracle) = oracle else {
-        return exact(&Field::inverse);
+        return exact(
+            Bls12_381::multi_miller_loop_shared(None, pairs()),
+            &Field::inverse,
+        );
     };
     // The residue witness check in place of the final exponentiation (Novakovic, Eagen, "On
     // Proving Pairings", https://eprint.iacr.org/2024/640; soundness in the documentation of
@@ -198,18 +202,29 @@ pub fn verify_kzg_proof_with_oracle<O: IOOracle>(
     // identity must come with a witness that passes the check (a failed check is a broken
     // prover and panics), and a claimed non-identity is settled by the exact final
     // exponentiation, which finds an identity all the same.
-    match curve_hints::bls12_381_kzg_residue_witness(oracle, &g1) {
+    let claim = curve_hints::bls12_381_kzg_residue_witness(oracle, &g1);
+    // The Miller loop of the two pairs, started at the residue witness or at one: `crypto`
+    // computes it, or with its `randomized_field_arithmetic` checks the accumulators of the
+    // prover instead (one check for both claims)
+    let mut miller_loop = |initial: Option<&crypto::bls12_381::Fq12>| {
+        crypto::hints::bls12_381_kzg_miller_loop(
+            &mut super::field_ops::CryptoHintsOracle(&mut *oracle),
+            initial,
+            &g1,
+        )
+    };
+    match claim {
         curve_hints::PairingClaim::Identity { c: _, d, s } => {
-            let l = Bls12_381::multi_miller_loop_shared(Some(&d), pairs());
+            let l = miller_loop(Some(&d));
             assert!(
                 crypto::oracle_common::residue_witness::bls12_381::check(&l, &d, &s),
                 "the residue witness of the KZG proof claimed to be valid is wrong"
             );
             true
         }
-        curve_hints::PairingClaim::NotIdentity { f_inverse } => {
-            exact(&|f| curve_hints::checked_inverse(f, f_inverse))
-        }
+        curve_hints::PairingClaim::NotIdentity { f_inverse } => exact(miller_loop(None), &|f| {
+            curve_hints::checked_inverse(f, f_inverse)
+        }),
     }
 }
 

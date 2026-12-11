@@ -1,6 +1,10 @@
+use core::mem::MaybeUninit;
 use u256::U256;
-use zk_ee::oracle::memory_io::OracleQuery;
-use zk_ee::oracle::query_ids::{U256_DIV_REM_ADVICE_QUERY_ID, U256_WIDE_DIV_REM_ADVICE_QUERY_ID};
+use zk_ee::oracle::memory_io::{MemoryOracle, OracleQuery};
+use zk_ee::oracle::query_ids::{
+    U256_DIV_REM_ADVICE_QUERY_ID, U256_WIDE_DIV_REM_ADVICE_QUERY_ID,
+    U256_WIDE_DIV_REM_SIZED_ADVICE_QUERY_ID,
+};
 use zk_ee::oracle::IOOracle;
 use zk_ee::system::base_system_functions::{
     AddModNonZeroModulusExt, DivNonZeroDivisorExt, DivRemExt, MulModNonZeroModulusExt,
@@ -31,6 +35,60 @@ impl OracleQuery for U256WideDivRemAdviceQuery {
     /// `(dividend_lo, dividend_hi, divisor)`
     type Input = (U256, U256, U256);
     type Output = (U256, U256);
+}
+
+/// Advice for `(dividend_hi * 2^256 + dividend_lo) / divisor` in as many words as the quotient
+/// has. The answer starts with one word for the length: zero, then the quotient as one `U256`; or
+/// anything else, then its low and its high halves. The quotient has one word exactly when
+/// `dividend_hi < divisor`.
+///
+/// The operands are one block at one address, the divisor first: the layout of MULMOD's operands
+/// on the EVM stack once the product is formed over the two factors.
+///
+/// The length of the answer is not known before its first word, so this is not an
+/// [`OracleQuery`]: the querier sends the block and reads that word with [`Self::ask`], then
+/// reads the one or two words it announces, and ends the query.
+pub struct U256WideDivRemSizedAdviceQuery;
+
+impl U256WideDivRemSizedAdviceQuery {
+    pub const QUERY_ID: u32 = U256_WIDE_DIV_REM_SIZED_ADVICE_QUERY_ID;
+
+    /// Sends the query for the block `[divisor, dividend_lo, dividend_hi]` and reads the first word
+    /// of the answer: whether the quotient that follows has two words.
+    #[inline(always)]
+    pub fn ask<O: MemoryOracle>(oracle: &mut O, block: &[U256; 3]) -> bool {
+        oracle
+            .send_continuous(Self::QUERY_ID, block)
+            .and_then(|()| oracle.read_short::<bool>())
+            .expect("sized wide_div_rem oracle query failed")
+    }
+
+    /// Reads a quotient of one word and ends the query.
+    #[inline(always)]
+    pub fn one_word<'a, O: MemoryOracle>(
+        oracle: &mut O,
+        quotient: &'a mut MaybeUninit<U256>,
+    ) -> &'a mut U256 {
+        let quotient = oracle.init(quotient);
+        let finished = oracle.finish_query();
+        finished
+            .and(quotient)
+            .expect("sized wide_div_rem oracle query failed")
+    }
+
+    /// Reads a quotient of two words, the low one first, and ends the query.
+    #[inline(always)]
+    pub fn two_words<O: MemoryOracle>(oracle: &mut O) -> (U256, U256) {
+        let mut low = MaybeUninit::<U256>::uninit();
+        let mut high = MaybeUninit::<U256>::uninit();
+        let quotient = oracle
+            .init_composite((&mut low, &mut high))
+            .map(|(low, high)| (low.clone(), high.clone()));
+        let finished = oracle.finish_query();
+        finished
+            .and(quotient)
+            .expect("sized wide_div_rem oracle query failed")
+    }
 }
 
 /// Verifies a div_rem hint. On success, `dividend` is modified in-place to
@@ -247,12 +305,26 @@ impl<const USE_ADVICE: bool> MulModNonZeroModulusExt for MulModNonZeroModulusImp
     fn execute<O: IOOracle>(a: &mut U256, b: &U256, modulus: &mut U256, oracle: &mut O) {
         debug_assert!(!modulus.is_zero());
         if USE_ADVICE {
-            u256_mulmod_nonzero_modulus_with_advice(a, b, modulus, oracle)
+            // the advised routine works in one block of the three operands
+            let mut slots = [modulus.clone(), b.clone(), a.clone()];
+            u256_mulmod_nonzero_modulus_with_advice(&mut slots, oracle);
+            // SAFETY: the modulus slot is a distinct, aligned, initialized U256
+            unsafe { U256::write_into_ptr_unchecked(modulus as *mut U256, &slots[0]) };
         } else {
             // the product lands in (a, hi)
             let mut hi = a.clone();
             a.widening_mul_assign_into(&mut hi, b);
             u256_wide_div_rem_naive(a, &mut hi, modulus)
+        }
+    }
+
+    fn execute_in_slots<O: IOOracle>(slots: &mut [U256; 3], oracle: &mut O) {
+        debug_assert!(!slots[0].is_zero());
+        if USE_ADVICE {
+            u256_mulmod_nonzero_modulus_with_advice(slots, oracle)
+        } else {
+            let [modulus, b, a] = slots;
+            Self::execute(a, b, modulus, oracle)
         }
     }
 }
@@ -334,30 +406,92 @@ fn u256_wide_div_rem_with_advice<O: IOOracle>(
     core::mem::swap(dividend_lo, divisor);
 }
 
-/// `modulus = a * b mod modulus` with the quotient of the 512-bit product advised by
-/// the oracle. The caller has already ruled out a zero modulus. Works in place on
-/// the three operands: the product is formed in `a` (low half) and a scratch (high
-/// half), the quotient check runs on the modulus, and the remainder is copied into
-/// the modulus slot, so no operand is ever swapped.
+/// `slots[0] = slots[2] * slots[1] mod slots[0]` with the quotient of the 512-bit product advised
+/// by the oracle, for the operands in one block `[modulus, b, a]`: the three adjacent slots that
+/// MULMOD finds on the EVM stack. The caller has already ruled out a zero modulus.
+///
+/// The product is formed over the two factors, so that the block is
+/// `[modulus, product_lo, product_hi]` without a copy, and then, by what the product is:
+/// - below the modulus: it is the result, and nothing is asked;
+/// - otherwise the quotient is asked for once ([`U256WideDivRemSizedAdviceQuery`]), with the
+///   address of the block as the whole input, and the answer starts with its length:
+///   - one word, as it is whenever one of the factors is reduced: checked with one 512-bit product
+///     ([`remainder_with_one_word_quotient`]);
+///   - two words: checked with two ([`reduce_product_with_quotient`]).
+///
+/// Either check accepts only the quotient and the remainder of the division (they are unique) and
+/// panics otherwise. A true quotient of one word announced as two is accepted, at the cost of the
+/// longer check; one of two words announced as one is not, whatever its low half.
 #[inline]
-fn u256_mulmod_nonzero_modulus_with_advice<O: IOOracle>(
-    a: &mut U256,
-    b: &U256,
-    modulus: &mut U256,
-    oracle: &mut O,
-) {
-    debug_assert!(!modulus.is_zero());
+fn u256_mulmod_nonzero_modulus_with_advice<O: IOOracle>(slots: &mut [U256; 3], oracle: &mut O) {
+    debug_assert!(!slots[0].is_zero());
 
-    // product = (product_lo, product_hi) = a * b; `a` becomes the low half
-    let mut product_hi = a.clone();
-    let product_lo = a;
-    product_lo.widening_mul_assign_into(&mut product_hi, b);
+    let (_, factors) = slots.split_at_mut(1);
+    let factors: &mut [U256; 2] = factors.try_into().expect("two of the three slots");
+    U256::widening_mul_in_place(factors);
 
-    let (q_lo, q_hi) = query_wide_div_rem_hint(product_lo, &product_hi, modulus, oracle);
-    reduce_product_with_quotient(product_lo, &mut product_hi, modulus, q_lo, q_hi);
+    if slots[2].is_zero() && is_less_than(&slots[1], &slots[0]) {
+        let [modulus, product_lo, _] = slots;
+        // SAFETY: the modulus slot is a distinct, aligned, initialized U256
+        unsafe { U256::write_into_ptr_unchecked(modulus as *mut U256, product_lo) };
+        return;
+    }
+
+    if U256WideDivRemSizedAdviceQuery::ask(oracle, &*slots) {
+        return reduce_product_with_two_word_quotient(slots, oracle);
+    }
+    let mut quotient = MaybeUninit::uninit();
+    let quotient = U256WideDivRemSizedAdviceQuery::one_word(oracle, &mut quotient);
+    let [modulus, product_lo, product_hi] = slots;
+    let remainder = remainder_with_one_word_quotient(product_lo, product_hi, modulus, quotient);
 
     // SAFETY: the modulus slot is a distinct, aligned, initialized U256
+    unsafe { U256::write_into_ptr_unchecked(modulus as *mut U256, &remainder) };
+}
+
+/// The rest of [`u256_mulmod_nonzero_modulus_with_advice`] for a quotient announced as two words,
+/// which the product of two factors that are both above the modulus may have. Out of line: the
+/// common MULMOD has a reduced factor.
+#[cold]
+#[inline(never)]
+fn reduce_product_with_two_word_quotient<O: IOOracle>(slots: &mut [U256; 3], oracle: &mut O) {
+    let (q_lo, q_hi) = U256WideDivRemSizedAdviceQuery::two_words(oracle);
+    let [modulus, product_lo, product_hi] = slots;
+    reduce_product_with_quotient(product_lo, product_hi, modulus, q_lo, q_hi);
+    // SAFETY: the modulus slot is a distinct, aligned, initialized U256
     unsafe { U256::write_into_ptr_unchecked(modulus as *mut U256, product_lo) };
+}
+
+/// The remainder of the 512-bit product `(product_lo, product_hi)` modulo `modulus` from an
+/// advised one-word `quotient`. Panics if `product - quotient * modulus` is not in `[0, modulus)`:
+/// the quotient is not the one of the division.
+///
+/// `quotient * modulus = (qd_lo, qd_hi)` is one 512-bit product. The difference is
+/// `product_lo - qd_lo` in the low half, and its high half `product_hi - qd_hi - borrow` must be
+/// zero. The differences are values, which stay in registers; the product is left as it was.
+#[inline(always)]
+fn remainder_with_one_word_quotient(
+    product_lo: &U256,
+    product_hi: &U256,
+    modulus: &U256,
+    quotient: &U256,
+) -> U256 {
+    let mut scratch = MaybeUninit::uninit();
+    let [qd_lo, qd_hi] = U256::widening_mul_into(quotient, modulus, &mut scratch);
+    let (remainder, borrow) = product_lo.clone().overflowing_sub(qd_lo.clone());
+    // product_hi - qd_hi must be that borrow
+    let (high, negative) = product_hi.clone().overflowing_sub(qd_hi.clone());
+    let high_is_the_borrow = if borrow {
+        high.is_one()
+    } else {
+        high.is_zero()
+    };
+    let (_, reduced) = remainder.clone().overflowing_sub(modulus.clone());
+    assert!(
+        !negative && high_is_the_borrow && reduced,
+        "mulmod hint: wrong one-word quotient"
+    );
+    remainder
 }
 
 /// Reduces the 512-bit product `(product_lo, product_hi)` modulo `modulus` with its advised
@@ -404,7 +538,7 @@ pub(crate) fn reduce_product_with_quotient(
 mod tests {
     use super::*;
     use ruint::aliases::{U256 as HostU256, U512};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use zk_ee::oracle::memory_io::host::{
         InProcessMemoryOracle, QuerierMemory, ReadQueryInput, WriteQueryOutput,
@@ -442,7 +576,7 @@ mod tests {
         value.clone().into()
     }
 
-    /// Answers the two division queries the way the host does: reads the operands through the input word
+    /// Answers the division queries the way the host does: reads the operands through the input word
     /// and returns the quotient.
     fn host_division(query_id: u32, input_word: usize, memory: &dyn QuerierMemory) -> Vec<u32> {
         let mut response = vec![];
@@ -452,16 +586,50 @@ mod tests {
             q.write_output(&mut response);
         } else if query_id == U256_WIDE_DIV_REM_ADVICE_QUERY_ID {
             let (lo, hi, divisor) = <(U256, U256, U256)>::read_input(memory, input_word).unwrap();
-            let dividend = U512::from(host(&lo)) + (U512::from(host(&hi)) << 256);
-            let q: U512 = dividend / U512::from(host(&divisor));
-            let limbs = q.as_limbs();
-            let q_lo: U256 = HostU256::from_limbs(limbs[..4].try_into().unwrap()).into();
-            let q_hi: U256 = HostU256::from_limbs(limbs[4..].try_into().unwrap()).into();
-            (q_lo, q_hi).write_output(&mut response);
+            wide_quotient(&lo, &hi, &divisor).write_output(&mut response);
+        } else if query_id == U256_WIDE_DIV_REM_SIZED_ADVICE_QUERY_ID {
+            let [divisor, lo, hi] = <[U256; 3]>::read_input(memory, input_word).unwrap();
+            let (q_lo, q_hi) = wide_quotient(&lo, &hi, &divisor);
+            sized_answer(q_lo, (!q_hi.is_zero()).then_some(q_hi), &mut response);
         } else {
             panic!("unexpected query {query_id:#x}")
         }
         response
+    }
+
+    /// The two halves of `(hi * 2^256 + lo) / divisor`
+    fn wide_quotient(lo: &U256, hi: &U256, divisor: &U256) -> (U256, U256) {
+        let dividend = U512::from(host(lo)) + (U512::from(host(hi)) << 256);
+        let q: U512 = dividend / U512::from(host(divisor));
+        let limbs = q.as_limbs();
+        (
+            HostU256::from_limbs(limbs[..4].try_into().unwrap()).into(),
+            HostU256::from_limbs(limbs[4..].try_into().unwrap()).into(),
+        )
+    }
+
+    /// An answer to the sized query: the length word, then a quotient of one word, or of two with
+    /// a high half
+    fn sized_answer(q_lo: U256, q_hi: Option<U256>, response: &mut Vec<u32>) {
+        q_hi.is_some().write_output(response);
+        q_lo.write_output(response);
+        if let Some(q_hi) = q_hi {
+            q_hi.write_output(response);
+        }
+    }
+
+    /// An answer to the sized query with the quotient `q_lo`, announced as one word, or as two
+    /// with the high half `q_hi`
+    fn answer_sized_with(
+        q_lo: HostU256,
+        q_hi: Option<HostU256>,
+    ) -> impl FnMut(u32, usize, &dyn QuerierMemory) -> Vec<u32> + 'static {
+        move |query_id, _, _| {
+            assert_eq!(query_id, U256_WIDE_DIV_REM_SIZED_ADVICE_QUERY_ID);
+            let mut response = vec![];
+            sized_answer(q_lo.into(), q_hi.map(Into::into), &mut response);
+            response
+        }
     }
 
     fn samples() -> [HostU256; 12] {
@@ -522,6 +690,14 @@ mod tests {
                     );
                     assert_eq!(host(&m_u), reference_mulmod(a, b, m), "{a} * {b} mod {m}");
 
+                    let mut slots: [U256; 3] = [m.into(), b.into(), a.into()];
+                    MulModNonZeroModulusImpl::<USE_ADVICE>::execute_in_slots(&mut slots, oracle);
+                    assert_eq!(
+                        host(&slots[0]),
+                        reference_mulmod(a, b, m),
+                        "{a} * {b} mod {m}"
+                    );
+
                     let mut a_u: U256 = a.into();
                     let mut m_u: U256 = m.into();
                     AddModNonZeroModulusImpl::<USE_ADVICE>::execute(
@@ -568,6 +744,197 @@ mod tests {
                 assert_eq!(host(&m_u), reference_addmod(a, b, m));
             }
         }
+    }
+
+    /// Runs `a * b mod m` with advice and returns the result with the ids of the queries it made
+    fn mulmod_with(
+        a: HostU256,
+        b: HostU256,
+        m: HostU256,
+        mut answer: impl FnMut(u32, usize, &dyn QuerierMemory) -> Vec<u32> + 'static,
+    ) -> (HostU256, Vec<u32>) {
+        let queries = Rc::new(RefCell::new(vec![]));
+        let seen = Rc::clone(&queries);
+        let mut oracle = InProcessMemoryOracle::new(
+            move |query_id: u32, input_word: usize, memory: &dyn QuerierMemory| {
+                seen.borrow_mut().push(query_id);
+                answer(query_id, input_word, memory)
+            },
+        );
+        let mut slots: [U256; 3] = [m.into(), b.into(), a.into()];
+        MulModNonZeroModulusImpl::<true>::execute_in_slots(&mut slots, &mut oracle);
+        let in_slots = queries.borrow().clone();
+
+        // the same from three operands apart, with the same questions
+        let (mut a_u, b_u, mut m_u): (U256, U256, U256) = (a.into(), b.into(), m.into());
+        MulModNonZeroModulusImpl::<true>::execute(&mut a_u, &b_u, &mut m_u, &mut oracle);
+        assert_eq!(host(&m_u), host(&slots[0]), "{a} * {b} mod {m}");
+        assert_eq!(queries.borrow()[in_slots.len()..], in_slots[..]);
+        (host(&slots[0]), in_slots)
+    }
+
+    /// `a * b mod m` asks nothing for a product below the modulus and once otherwise, whatever the
+    /// length of the quotient
+    #[test]
+    fn mulmod_asks_for_the_quotient_once() {
+        let sized = U256_WIDE_DIV_REM_SIZED_ADVICE_QUERY_ID;
+        let (mut none, mut one, mut two) = (0, 0, 0);
+        for a in samples() {
+            for b in samples() {
+                for m in samples() {
+                    if m.is_zero() {
+                        continue;
+                    }
+                    let (result, queries) = mulmod_with(a, b, m, host_division);
+                    assert_eq!(result, reference_mulmod(a, b, m), "{a} * {b} mod {m}");
+                    let product = a.widening_mul(b);
+                    let expected: &[u32] = if product < U512::from(m) {
+                        none += 1;
+                        &[]
+                    } else {
+                        if (product >> 256) < U512::from(m) {
+                            one += 1;
+                        } else {
+                            two += 1;
+                        }
+                        &[sized]
+                    };
+                    assert_eq!(queries, expected, "{a} * {b} mod {m}");
+                }
+            }
+        }
+        assert!(none > 0 && one > 0 && two > 0);
+    }
+
+    /// The edges of the one-word check: the largest product and quotient, a remainder of zero and
+    /// of `m - 1`, with a borrow from the high half and without one
+    #[test]
+    fn mulmod_with_a_one_word_quotient_at_its_edges() {
+        let max = HostU256::MAX;
+        let one = HostU256::from(1u64);
+        let top = one << 255;
+        for (a, b, m) in [
+            (max, max - one, max),
+            (max - one, max - one, max),
+            (max, top, top + one),
+            (top, top, top + one),
+            (max, HostU256::from(2u64), HostU256::from(3u64)),
+            (top, HostU256::from(2u64), HostU256::from(2u64)),
+            (max, one, max),
+            (max, one, max - one),
+            (max - one, max, max),
+            (top + one, top + one, max),
+        ] {
+            let quotient = a.widening_mul(b) / U512::from(m);
+            assert!(
+                quotient >> 256 == U512::ZERO,
+                "{a} * {b} / {m} has one word"
+            );
+            let (result, queries) = mulmod_with(a, b, m, host_division);
+            assert_eq!(result, reference_mulmod(a, b, m), "{a} * {b} mod {m}");
+            assert!(queries.len() <= 1, "{a} * {b} mod {m}: {queries:?}");
+        }
+    }
+
+    /// Reduced factors modulo the scalar field of bn254, the common MULMOD, with the quotient of
+    /// their product
+    fn reduced_factors() -> (HostU256, HostU256, HostU256, HostU256) {
+        let m = HostU256::from_limbs([
+            0x43e1_f593_f000_0001,
+            0x2833_e848_79b9_7091,
+            0xb850_45b6_8181_585d,
+            0x3064_4e72_e131_a029,
+        ]);
+        let a = m - HostU256::from(5u64);
+        let b = m - HostU256::from(11u64);
+        let quotient = HostU256::from_limbs(
+            (a.widening_mul(b) / U512::from(m)).as_limbs()[..4]
+                .try_into()
+                .unwrap(),
+        );
+        (a, b, m, quotient)
+    }
+
+    /// A quotient of one word announced as two is accepted by the longer check
+    #[test]
+    fn one_word_quotient_announced_as_two_is_accepted() {
+        let (a, b, m, quotient) = reduced_factors();
+        let (result, queries) =
+            mulmod_with(a, b, m, answer_sized_with(quotient, Some(HostU256::ZERO)));
+        assert_eq!(result, reference_mulmod(a, b, m));
+        assert_eq!(queries, [U256_WIDE_DIV_REM_SIZED_ADVICE_QUERY_ID]);
+    }
+
+    /// A one-word quotient that is not the one of the division stops the routine, whatever it is:
+    /// one more and one less (the remainder leaves the range on either side), the remainder
+    /// itself, zero, the largest word, and a quotient whose product with the modulus has the
+    /// right low half only
+    #[test]
+    fn wrong_one_word_quotients_are_rejected() {
+        let (a, b, m, quotient) = reduced_factors();
+        let wrong = [
+            quotient + HostU256::from(1u64),
+            quotient - HostU256::from(1u64),
+            reference_mulmod(a, b, m),
+            HostU256::ZERO,
+            HostU256::MAX,
+            quotient ^ (HostU256::from(1u64) << 255),
+        ];
+        for wrong_quotient in wrong {
+            let panic = std::panic::catch_unwind(move || {
+                mulmod_with(a, b, m, answer_sized_with(wrong_quotient, None))
+            })
+            .expect_err("a wrong quotient must not be accepted");
+            let message = panic
+                .downcast_ref::<&str>()
+                .expect("the message of the check");
+            assert_eq!(
+                *message, "mulmod hint: wrong one-word quotient",
+                "{wrong_quotient}"
+            );
+        }
+    }
+
+    /// The low half of a quotient of two words, announced as the whole of it, is rejected: there
+    /// is no second question
+    #[test]
+    #[should_panic(expected = "mulmod hint: wrong one-word quotient")]
+    fn two_word_quotient_announced_as_one_is_rejected() {
+        let m = HostU256::from(7u64);
+        let a = HostU256::MAX;
+        let b = HostU256::MAX - HostU256::from(1u64);
+        let quotient = a.widening_mul(b) / U512::from(m);
+        assert!(quotient >> 256 != U512::ZERO);
+        let low = HostU256::from_limbs(quotient.as_limbs()[..4].try_into().unwrap());
+        let _ = mulmod_with(a, b, m, answer_sized_with(low, None));
+    }
+
+    /// A wrong quotient announced as two words is rejected by the longer check
+    #[test]
+    #[should_panic(expected = "mulmod hint: remainder out of range")]
+    fn wrong_two_word_quotient_is_rejected() {
+        let m = HostU256::MAX - HostU256::from(58u64);
+        let a = m - HostU256::from(5u64);
+        let b = m - HostU256::from(11u64);
+        let _ = mulmod_with(
+            a,
+            b,
+            m,
+            answer_sized_with(HostU256::from(7u64), Some(HostU256::ZERO)),
+        );
+    }
+
+    /// An answer longer than the length it announces is refused when the query ends
+    #[test]
+    #[should_panic(expected = "sized wide_div_rem oracle query failed")]
+    fn sized_answer_with_excess_words_is_rejected() {
+        let (a, b, m, quotient) = reduced_factors();
+        let _ = mulmod_with(a, b, m, move |_, _, _| {
+            let mut response = vec![];
+            false.write_output(&mut response);
+            (U256::from(quotient), U256::zero()).write_output(&mut response);
+            response
+        });
     }
 
     #[test]

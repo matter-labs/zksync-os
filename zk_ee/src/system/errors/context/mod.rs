@@ -36,7 +36,7 @@ pub trait IErrorContext {
     fn into_vec(self) -> Option<Vec<NamedContextElement>>;
 }
 
-#[cfg(not(target_arch = "riscv32"))]
+#[cfg(not(proving_target))]
 pub type ErrorContext = nonempty::ErrorContext;
-#[cfg(target_arch = "riscv32")]
+#[cfg(proving_target)]
 pub type ErrorContext = empty::ErrorContext;

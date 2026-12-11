@@ -121,11 +121,9 @@ pub(crate) fn bigint_from_be(bytes: &[u8; 32]) -> <crypto::bn254::Fq as PrimeFie
 
 #[cfg(not(target_arch = "riscv32"))]
 pub(crate) fn bigint_from_be(bytes: &[u8; 32]) -> <crypto::bn254::Fq as PrimeField>::BigInt {
-    let mut limbs = [0u64; 4];
-    for (limb, chunk) in limbs.iter_mut().zip(bytes.as_chunks::<8>().0.iter().rev()) {
-        *limb = u64::from_be_bytes(*chunk);
-    }
-    <crypto::bn254::Fq as PrimeField>::BigInt::new(limbs)
+    <crypto::bn254::Fq as PrimeField>::BigInt::new(crypto::byte_order64::be_bytes_to_le_limbs(
+        bytes,
+    ))
 }
 
 /// `value` big-endian in `out`
@@ -136,14 +134,7 @@ fn write_bigint_be(value: &<crypto::bn254::Fq as PrimeField>::BigInt, out: &mut 
 
 #[cfg(not(target_arch = "riscv32"))]
 fn write_bigint_be(value: &<crypto::bn254::Fq as PrimeField>::BigInt, out: &mut [u8; 32]) {
-    for (chunk, limb) in out
-        .as_chunks_mut::<8>()
-        .0
-        .iter_mut()
-        .zip(value.as_ref().iter().rev())
-    {
-        *chunk = limb.to_be_bytes();
-    }
+    crypto::byte_order64::le_limbs_to_be_bytes(&value.0, out);
 }
 
 /// The curve point with the big-endian coordinates `x` and `y`: `Err` unless both are below

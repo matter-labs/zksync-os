@@ -52,6 +52,17 @@ pub const U256_DIV_REM_ADVICE_QUERY_ID: u32 = ADVICE_SUBSPACE_MASK | 0x30; // 0x
 /// Guest derives remainder r = dividend - q*divisor and verifies 0 <= r < divisor.
 pub const U256_WIDE_DIV_REM_ADVICE_QUERY_ID: u32 = ADVICE_SUBSPACE_MASK | 0x31; // 0x40050031
 
+/// Query to get the quotient of a 512-bit dividend by a 256-bit divisor in as many 256-bit words
+/// as it has, for a querier that holds the operands in one block (a product formed over its two
+/// factors, next to the modulus, is one).
+/// Guest sends one pointer to the block `[divisor, dividend_lo, dividend_hi]`. Host returns one
+/// word that says how long the quotient is, then the quotient: after a zero word its low 256 bits,
+/// which are all of it; after any other word its low and its high 256 bits.
+/// Guest derives r = dividend - q*divisor and verifies 0 <= r < divisor, with one 512-bit product
+/// for a quotient of one word and with two otherwise. The check of the claimed length must hold:
+/// there is no second query.
+pub const U256_WIDE_DIV_REM_SIZED_ADVICE_QUERY_ID: u32 = ADVICE_SUBSPACE_MASK | 0x32; // 0x40050032
+
 /// Transaction-related queries
 pub const TRANSACTION_SUBSPACE_MASK: u32 = BASIC_SUBSPACE_MASK | 0x00_06_00_00; // 0x40060000
 /// Block- (and batch-) related queries

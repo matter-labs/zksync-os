@@ -92,12 +92,10 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         )?;
         self.ip = self.ip.wrapping_add(N);
         let value = if S::CODE_IS_PADDED || self.ip <= self.code_end {
-            let mut acc = 0u64;
-            for i in 0..N {
-                // SAFETY: the whole immediate is in the code, or in its zero padding
-                acc = (acc << 8) | unsafe { self.ip.sub(N - i).read() } as u64;
-            }
-            acc
+            // SAFETY: the whole immediate is in the code, or in its zero padding
+            let immediate = unsafe { &*self.ip.sub(N).cast::<[u8; N]>() };
+            // packed in pairs on the proving target, where shifting the bytes in costs more
+            crypto::byte_order64::read_be_uint::<N>(immediate)
         } else {
             // SAFETY: bounds checked per byte
             unsafe { read_immediate_truncated::<N>(self.ip.wrapping_sub(N), self.code_end) }
@@ -118,8 +116,9 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         // carry almost all of the measured saving, other sizes save under a cycle per
         // push. Misaligned immediates take the helper's shift/glue path; the byte loop
         // below handles the other PUSH sizes. Their slot is not zeroed up front:
-        // every byte is written below.
-        let use_rev8 = const { cfg!(target_arch = "riscv32") && (N == 20 || N == 32) };
+        // every byte is written below. The RV64 guest reads 64-bit words, the RV32 one
+        // 32-bit words.
+        let use_rev8 = const { cfg!(proving_target) && (N == 20 || N == 32) };
         let slot = if use_rev8 {
             self.stack.push_slot_uninit()?
         } else {
@@ -133,10 +132,24 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
                 // stack slot that does not overlap the code. PUSH20 zeroes the high 12 bytes,
                 // the helper writes the low N (a multiple of four, so no partial word).
                 unsafe {
-                    u256::byte_order::read_be_into_words::<N>(self.ip.sub(N), slot.cast());
-                    if N == 20 {
-                        for i in 5..8 {
-                            slot.cast::<u32>().add(i).write(0);
+                    #[cfg(target_pointer_width = "64")]
+                    {
+                        // three words for PUSH20 (the third zero-padded), four for PUSH32
+                        crypto::byte_order64::read_be_into_u64_words::<N>(
+                            self.ip.sub(N),
+                            slot.cast(),
+                        );
+                        if N == 20 {
+                            slot.cast::<u64>().add(3).write(0);
+                        }
+                    }
+                    #[cfg(not(target_pointer_width = "64"))]
+                    {
+                        u256::byte_order::read_be_into_words::<N>(self.ip.sub(N), slot.cast());
+                        if N == 20 {
+                            for i in 5..8 {
+                                slot.cast::<u32>().add(i).write(0);
+                            }
                         }
                     }
                 };

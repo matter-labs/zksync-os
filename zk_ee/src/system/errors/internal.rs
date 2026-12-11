@@ -12,7 +12,7 @@ use super::{
 /// [Metadata]): without it the error is a zero-sized marker on the proving target,
 /// which keeps every `Result` carrying it small.
 ///
-#[cfg_attr(target_arch = "riscv32", derive(Copy))]
+#[cfg_attr(proving_target, derive(Copy))]
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct InternalError {
     #[cfg(feature = "error_origins")]

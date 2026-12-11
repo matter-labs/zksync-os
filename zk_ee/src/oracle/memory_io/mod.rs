@@ -20,8 +20,8 @@
 //!   - a composite output, a tuple of two to four destinations ([`CompositeDeserializable`]), is the
 //!     concatenation of its elements, each written and validated in turn.
 //! - A dynamically sized response keeps the existing behavior: the oracle first claims its length, which
-//!   must fit into the destination ([`DynamicDestination`]), then writes the words. The claim counts `u32`
-//!   words, so that a response is the same sequence of words on every target.
+//!   must fit into the destination ([`DynamicDestination`]), then writes the words. The RV64 wire
+//!   counts 64-bit words. Legacy wire lengths count 32-bit words.
 //!
 //! [`OracleQuery`] and [`DynamicOracleQuery`] bind the input and output types of a query to its ID, as
 //! [`SimpleOracleQuery`](super::simple_oracle_query::SimpleOracleQuery) does.
@@ -53,8 +53,8 @@ mod tests;
 
 pub use self::composite::{CompositeDeserializable, CompositeSerializable};
 pub use self::continuous::{normalize_bool, ContinuousDeserializable, ContinuousSerializable};
+pub(crate) use self::dynamic::write_usize_words;
 pub use self::dynamic::DynamicDestination;
-pub(crate) use self::dynamic::{write_usize_words, U32_WORDS_PER_USIZE};
 pub use self::oracle::MemoryOracle;
 pub use self::query::{
     get_bytes_with_length_query, DynamicOracleQuery, OracleQuery, QueryInput, QueryOutput,

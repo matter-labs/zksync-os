@@ -6,7 +6,7 @@ use super::{
 };
 
 #[repr(u8)]
-#[cfg_attr(target_arch = "riscv32", derive(Copy))]
+#[cfg_attr(proving_target, derive(Copy))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SystemError {
     LeafDefect(InternalError),

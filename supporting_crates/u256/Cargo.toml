@@ -13,11 +13,21 @@ categories.workspace = true
 ruint = { workspace = true, default-features = false }
 serde = { workspace = true, default-features = false, features = ["derive"] }
 delegated_u256 = { path = "../delegated_u256" }
+# The limb routines on the carry-flag instructions of Binbender (`limb_carry`) and the byte order
+# of 64-bit words (`byte_order64`), under the `U256` of that guest
+crypto = { workspace = true, optional = true }
 
 [features]
 serde = ["ruint/serde", "delegated_u256/serde"]
 bytereverse_delegation = ["delegated_u256/bytereverse_delegation"]
 delegation = []
+# `U256` is the integer on the carry-flag instructions of the RV64 machine of Binbender
+# (`binbender`): sums, differences and comparisons are carry chains, the 512-bit product a
+# routine on them, big-endian words go through `rev8`. For `riscv64` only; the same name selects
+# the instructions in airbender-crypto, whose limb routines this builds on.
+binbender_carry_ops = ["dep:crypto", "crypto/binbender_carry_ops"]
 
 [dev-dependencies]
 proptest = { workspace = true }
+# The tests build the `U256` of the Binbender guest on the host, over the portable paths
+crypto = { workspace = true }

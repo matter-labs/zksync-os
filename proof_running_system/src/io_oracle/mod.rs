@@ -31,8 +31,7 @@ impl<I: NonDeterminismCSRSourceImplementation> Iterator for CsrBasedIOOracleIter
             None
         } else {
             self.remaining -= 1;
-            // On RV64 a CSR word carries the whole `usize`: the two `u32` words of the wire format
-            // of the RV32 guest are one advice word, the earlier one in the low half.
+            // One CSR read yields one native-width iterator value.
             Some(I::csr_read_impl())
         }
     }
@@ -88,7 +87,7 @@ impl<NDS: NonDeterminismCSRSourceImplementation> CsrBasedIOOracle<NDS> {
         })
     }
 
-    /// On RV64 a CSR word carries two response words wherever the querier takes two at once.
+    /// RV64 transports one complete scalar or payload limb per CSR word.
     #[cfg(target_arch = "riscv64")]
     #[inline(always)]
     fn word_channel_oracle() -> PackedWordChannelOracle<CsrWordChannel<NDS>> {
@@ -107,6 +106,21 @@ impl<NDS: NonDeterminismCSRSourceImplementation> MemoryOracle for CsrBasedIOOrac
     #[inline(always)]
     fn read_word(&mut self) -> Result<u32, InternalError> {
         Self::word_channel_oracle().read_word()
+    }
+
+    #[inline(always)]
+    fn read_scalar(&mut self) -> Result<u64, InternalError> {
+        Self::word_channel_oracle().read_scalar()
+    }
+
+    #[inline(always)]
+    fn read_response_len(&mut self) -> Result<usize, InternalError> {
+        Self::word_channel_oracle().read_response_len()
+    }
+
+    #[inline(always)]
+    fn read_modexp_lengths(&mut self) -> Result<(usize, usize), InternalError> {
+        Self::word_channel_oracle().read_modexp_lengths()
     }
 
     #[inline(always)]
@@ -138,23 +152,11 @@ impl<NDS: NonDeterminismCSRSourceImplementation> IOOracle for CsrBasedIOOracle<N
         // write length
         let iterator_len = iter_to_write.len();
         assert!(iterator_len == <I as UsizeSerializable>::USIZE_LEN);
-        const WORDS_PER_USIZE: usize = core::mem::size_of::<usize>() / 4;
-        NDS::csr_write_impl(iterator_len * WORDS_PER_USIZE);
-        // write content
-        let mut remaining_len = iterator_len;
+        NDS::csr_write_impl(iterator_len);
         for value in iter_to_write {
-            assert!(remaining_len != 0);
-            NDS::csr_write_impl(value & u32::MAX as usize);
-            #[cfg(target_arch = "riscv64")]
-            NDS::csr_write_impl(value >> 32);
-            remaining_len -= 1;
+            NDS::csr_write_impl(value);
         }
-        assert!(remaining_len == 0);
-        // We can expect that length of the result is returned via read.
-        // the length in `u32` words; on RV64 only the low half of the CSR word carries it
-        let wire_len = NDS::csr_read_impl() as u32 as usize;
-        assert!(wire_len.is_multiple_of(WORDS_PER_USIZE));
-        let remaining_len = wire_len / WORDS_PER_USIZE;
+        let remaining_len = NDS::csr_read_impl();
         let it = CsrBasedIOOracleIterator::<NDS> {
             remaining: remaining_len,
             _marker: core::marker::PhantomData,
