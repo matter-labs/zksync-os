@@ -98,6 +98,15 @@ impl<NDS: NonDeterminismCSRSourceImplementation> CsrBasedIOOracle<NDS> {
 }
 
 impl<NDS: NonDeterminismCSRSourceImplementation> MemoryOracle for CsrBasedIOOracle<NDS> {
+    // RV64 consumes responses in order. No request or input address
+    // escapes to the host, so the compiler can discard request-only staging.
+    #[cfg(all(target_arch = "riscv64", feature = "non-interactive-advice"))]
+    #[inline(always)]
+    fn send_query(&mut self, _query_id: u32, _input_word: usize) -> Result<(), InternalError> {
+        Ok(())
+    }
+
+    #[cfg(not(all(target_arch = "riscv64", feature = "non-interactive-advice")))]
     #[inline(always)]
     fn send_query(&mut self, query_id: u32, input_word: usize) -> Result<(), InternalError> {
         Self::word_channel_oracle().send_query(query_id, input_word)
@@ -147,15 +156,20 @@ impl<NDS: NonDeterminismCSRSourceImplementation> IOOracle for CsrBasedIOOracle<N
         const {
             assert!(core::mem::size_of::<usize>() == core::mem::size_of::<u32>());
         }
-        NDS::csr_write_impl(query_type as usize);
-        let iter_to_write = UsizeSerializable::iter(input);
-        // write length
-        let iterator_len = iter_to_write.len();
-        assert!(iterator_len == <I as UsizeSerializable>::USIZE_LEN);
-        NDS::csr_write_impl(iterator_len);
-        for value in iter_to_write {
-            NDS::csr_write_impl(value);
+        #[cfg(not(all(target_arch = "riscv64", feature = "non-interactive-advice")))]
+        {
+            NDS::csr_write_impl(query_type as usize);
+            let iter_to_write = UsizeSerializable::iter(input);
+            // write length
+            let iterator_len = iter_to_write.len();
+            assert!(iterator_len == <I as UsizeSerializable>::USIZE_LEN);
+            NDS::csr_write_impl(iterator_len);
+            for value in iter_to_write {
+                NDS::csr_write_impl(value);
+            }
         }
+        #[cfg(all(target_arch = "riscv64", feature = "non-interactive-advice"))]
+        let _ = (query_type, input);
         let remaining_len = NDS::csr_read_impl();
         let it = CsrBasedIOOracleIterator::<NDS> {
             remaining: remaining_len,

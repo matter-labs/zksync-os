@@ -45,6 +45,8 @@ panic = "abort"
 debug = false
 
 [features]
+# Consume RV64 responses without publishing requests to the host.
+non-interactive-advice = ["proof_running_system/non-interactive-advice"]
 external-rv64-runtime = []
 scalloc = ["proof_running_system/scalloc"]
 bytereverse_delegation = ["proof_running_system/bytereverse_delegation"]

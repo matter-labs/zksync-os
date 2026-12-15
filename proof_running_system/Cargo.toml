@@ -29,6 +29,7 @@ hex = { workspace = true }
 fastrand = "2.0.2"
 
 [features]
+non-interactive-advice = []
 keccak-call = ["basic_system/keccak-call"]
 testing = ["zk_ee/testing", "evm_interpreter/testing", "basic_system/testing", "basic_bootloader/testing"]
 default = ["testing"]
