@@ -776,6 +776,12 @@ impl NonDeterminismCSRSource for ReadWitnessSource {
 }
 
 impl IOOracle for ReadWitnessSource {
+    fn record_trie_index(&mut self, index: usize) {
+        if self.guest_reads_native_responses {
+            self.packed([index as u64]);
+        }
+    }
+
     type RawIterator<'a> = <ZkEENonDeterminismSource as IOOracle>::RawIterator<'a>;
 
     fn raw_query<'a, I>(

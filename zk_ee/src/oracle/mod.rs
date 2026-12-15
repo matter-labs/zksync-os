@@ -50,6 +50,8 @@ use core::num::NonZeroU32;
 /// Every oracle also serves the memory-based protocol of [`memory_io`] (`MemoryOracle`), where
 /// inputs are passed by address and responses are written memcpy-like.
 pub trait IOOracle: 'static + Sized + MemoryOracle {
+    fn record_trie_index(&mut self, _index: usize) {}
+
     /// Iterator type that oracle returns for raw usize values
     type RawIterator<'a>: ExactSizeIterator<Item = usize>;
 

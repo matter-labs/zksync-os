@@ -58,6 +58,16 @@ impl TrieKey {
         Self::NUM_NIBBLES
     }
 
+    /// The validated leaf ends at nibble 64. Odd paths begin in the low half
+    /// of the byte at `depth`, then both suffixes consist of whole bytes.
+    fn matches_leaf(&self, depth: usize, compact: &[u8]) -> bool {
+        if depth & 1 != 0 && compact[0] & 15 != self.nibble(depth) {
+            return false;
+        }
+        let bytes = self.0.map(u32::to_be_bytes);
+        compact[1..] == bytes.as_flattened()[depth.div_ceil(2)..]
+    }
+
     /// Common prefix of `segment` with the key starting at nibble `from`
     fn common_prefix_with_segment(&self, from: usize, segment: &[u8]) -> usize {
         debug_assert!(from + segment.len() <= Self::NUM_NIBBLES);
@@ -109,8 +119,8 @@ impl Segment {
         Ok(new)
     }
 
-    /// Decode hex-prefix ("compact") encoding in place. Returns whether it is a leaf
-    fn set_from_compact(&mut self, encoding: &[u8]) -> Result<bool, ()> {
+    /// Check the hex prefix even if the leaf never needs expanding.
+    fn compact_len(encoding: &[u8]) -> Result<(bool, u8), ()> {
         let Some((first, rest)) = encoding.split_first() else {
             return Err(());
         };
@@ -127,8 +137,13 @@ impl Segment {
         if len > TrieKey::NUM_NIBBLES {
             return Err(());
         }
+        Ok((is_leaf, len as u8))
+    }
+
+    fn unpack(&mut self, encoding: &[u8]) {
+        let (first, rest) = encoding.split_first().expect("checked compact path");
         let mut index = 0;
-        if is_odd {
+        if self.len & 1 != 0 {
             self.nibbles[0] = first & 0x0f;
             index = 1;
         }
@@ -137,9 +152,6 @@ impl Segment {
             self.nibbles[index + 1] = byte & 0x0f;
             index += 2;
         }
-        self.len = len as u8;
-
-        Ok(is_leaf)
     }
 }
 
@@ -210,9 +222,12 @@ struct Line<'a> {
     modified: bool,
     /// Branch: number of non-empty children
     num_children: u8,
-    /// Leaf and extension
+    /// For a borrowed leaf only the length is set until a split or merge.
     segment: Segment,
-    /// Leaf: full RLP item of the value
+    compact_leaf: &'a [u8],
+    /// For an unexpanded dense branch, only the changed children live in the array.
+    changed: u16,
+    /// Leaf value or the original encoding of a dense branch. Empty for other branches.
     value: &'a [u8],
     /// Extension
     child: ChildRef<'a>,
@@ -227,11 +242,20 @@ impl<'a> Line<'a> {
         parent_slot: 0,
         modified: false,
         num_children: 0,
+        changed: 0,
         segment: Segment::EMPTY,
+        compact_leaf: &[],
         value: &[],
         child: ChildRef::EMPTY,
         children: [ChildRef::EMPTY; 16],
     };
+
+    fn expand_leaf(&mut self) {
+        if !self.compact_leaf.is_empty() {
+            self.segment.unpack(self.compact_leaf);
+            self.compact_leaf = &[];
+        }
+    }
 
     fn validate(&self) -> Result<(), ()> {
         let depth = self.depth as usize;
@@ -250,10 +274,73 @@ impl<'a> Line<'a> {
         }
     }
 
+    #[inline]
+    fn branch_child(&self, index: usize) -> ChildRef<'a> {
+        if self.value.is_empty() || self.changed & (1 << index) != 0 {
+            self.children[index]
+        } else {
+            let at = 3 + index * 33;
+            ChildRef {
+                key: &self.value[at..at + 33],
+                encoding: &[],
+            }
+        }
+    }
+
+    fn set_branch_child(&mut self, index: usize, child: ChildRef<'a>) {
+        if !self.value.is_empty() {
+            if child.key.len() == 33 && child.key[0] == 0xa0 {
+                self.changed |= 1 << index;
+            } else {
+                // A deletion or inline child changes the layout. Restore the other
+                // slots before using the general encoder or collapsing this branch.
+                for i in 0..16 {
+                    self.children[i] = self.branch_child(i);
+                }
+                self.value = &[];
+            }
+        }
+        self.children[index] = child;
+    }
+
+    fn encode_children(&self, interner: &mut (impl Interner<'a> + 'a)) -> Result<&'a [u8], ()> {
+        if self.value.is_empty() {
+            return encode_branch(interner, &self.children);
+        }
+        let mut buffer = interner.get_buffer(532)?;
+        let mut start = 0;
+        for i in 0..16 {
+            if self.changed & (1 << i) != 0 {
+                let at = 3 + i * 33;
+                buffer.write_slice(&self.value[start..at]);
+                buffer.write_slice(self.children[i].key);
+                start = at + 33;
+            }
+        }
+        buffer.write_slice(&self.value[start..]);
+        Ok(buffer.flush())
+    }
+
     /// Parse a node encoding straight into the line
     fn parse_into(&mut self, raw_encoding: &'a [u8]) -> Result<(), ()> {
         if raw_encoding.len() < 3 {
             return Err(());
+        }
+        // 16 hash items plus the empty branch value form a 529-byte list payload.
+        if raw_encoding.len() == 532
+            && raw_encoding[..3] == [0xf9, 0x02, 0x11]
+            && raw_encoding[531] == 0x80
+            && raw_encoding[3..531]
+                .as_chunks::<33>()
+                .0
+                .iter()
+                .all(|slot| slot[0] == 0xa0)
+        {
+            self.kind = Kind::Branch;
+            self.num_children = 16;
+            self.value = raw_encoding;
+            self.changed = 0;
+            return Ok(());
         }
         let mut data = raw_encoding;
         let b0 = consume(&mut data, 1)?[0];
@@ -275,13 +362,17 @@ impl<'a> Line<'a> {
         if data.is_empty() {
             // leaf or extension
             let nibbles_encoding = RLPSlice::from_slice(piece_0)?;
-            let is_leaf = self.segment.set_from_compact(nibbles_encoding.data())?;
+            let compact = nibbles_encoding.data();
+            let (is_leaf, len) = Segment::compact_len(compact)?;
+            self.segment.len = len;
             if is_leaf {
                 // value must be a string item
                 let _ = RLPSlice::from_slice(piece_1)?;
+                self.compact_leaf = compact;
                 self.value = piece_1;
                 self.kind = Kind::Leaf;
             } else {
+                self.segment.unpack(compact);
                 if self.segment.len == 0 {
                     return Err(());
                 }
@@ -309,6 +400,7 @@ impl<'a> Line<'a> {
             if count < 2 {
                 return Err(());
             }
+            self.value = &[];
             self.num_children = count;
             self.kind = Kind::Branch;
         }
@@ -366,7 +458,21 @@ fn encode_short_node<'a>(
     segment: &[u8],
     payload: &[u8],
 ) -> Result<&'a [u8], ()> {
-    let compact_len = segment.len() / 2 + 1;
+    encode_path(interner, is_leaf, segment, &[], payload)
+}
+
+fn encode_path<'a>(
+    interner: &mut (impl Interner<'a> + 'a),
+    is_leaf: bool,
+    segment: &[u8],
+    compact: &[u8],
+    payload: &[u8],
+) -> Result<&'a [u8], ()> {
+    let compact_len = if compact.is_empty() {
+        segment.len() / 2 + 1
+    } else {
+        compact.len()
+    };
     // single byte of compact encoding is always below 0x80
     let nibbles_item_len = if compact_len == 1 { 1 } else { 1 + compact_len };
     let payload_len = nibbles_item_len + payload.len();
@@ -376,7 +482,11 @@ fn encode_short_node<'a>(
     if compact_len > 1 {
         buffer.write_byte(0x80 + compact_len as u8);
     }
-    write_nibbles(&mut buffer, is_leaf, segment);
+    if compact.is_empty() {
+        write_nibbles(&mut buffer, is_leaf, segment);
+    } else {
+        buffer.write_slice(compact);
+    }
     buffer.write_slice(payload);
 
     Ok(buffer.flush())
@@ -574,6 +684,7 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
             line.kind = Kind::Empty;
             line.modified = false;
             line.value = &[];
+            line.compact_leaf = &[];
             line.child = ChildRef::EMPTY;
             line.children = [ChildRef::EMPTY; 16];
         }
@@ -641,6 +752,7 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
             return Err(());
         }
         let line = &mut self.lines[self.num_lines];
+        line.compact_leaf = &[];
         line.depth = depth as u8;
         line.parent_slot = parent_slot;
         line.modified = modified;
@@ -721,7 +833,7 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
                 Kind::Empty => return Err(()),
                 Kind::Branch => {
                     let nibble = key.nibble(depth);
-                    let child = top.children[nibble as usize];
+                    let child = top.branch_child(nibble as usize);
                     if child.is_empty() {
                         self.cursor = Cursor::EmptySlot { nibble };
                         return Ok(None);
@@ -745,8 +857,18 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
                     }
                 }
                 Kind::Leaf => {
-                    let common = key.common_prefix_with_segment(depth, top.segment.as_slice());
-                    if common == top.segment.len as usize {
+                    let len = top.segment.len as usize;
+                    let common = if !top.compact_leaf.is_empty()
+                        && key.matches_leaf(depth, top.compact_leaf)
+                    {
+                        len
+                    } else {
+                        let top = self.top_mut().ok_or(())?;
+                        top.expand_leaf();
+                        key.common_prefix_with_segment(depth, top.segment.as_slice())
+                    };
+                    if common == len {
+                        let top = self.top().ok_or(())?;
                         let data = RLPSlice::from_slice(top.value)?.data();
                         self.cursor = Cursor::AtLeaf;
                         return Ok(Some(data));
@@ -886,6 +1008,7 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
         };
         let branch = &mut self.lines[branch_index];
         branch.kind = Kind::Branch;
+        branch.value = &[];
         branch.modified = true;
         branch.children = [ChildRef::EMPTY; 16];
         branch.children[old_nibble as usize] = old_ref;
@@ -918,7 +1041,7 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
                 if parent.kind != Kind::Branch {
                     return Err(());
                 }
-                parent.children[leaf.parent_slot as usize] = ChildRef::EMPTY;
+                parent.set_branch_child(leaf.parent_slot as usize, ChildRef::EMPTY);
                 parent.num_children -= 1;
                 parent.modified = true;
             }
@@ -949,10 +1072,11 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
         }
         let folded = match line.kind {
             Kind::Empty => return Err(()),
-            Kind::Leaf => Folded::Encoded(encode_short_node(
+            Kind::Leaf => Folded::Encoded(encode_path(
                 interner,
                 true,
                 line.segment.as_slice(),
+                line.compact_leaf,
                 line.value,
             )?),
             Kind::Extension => {
@@ -986,6 +1110,9 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
                         return Err(());
                     };
                     collapsed.parse_into(raw)?;
+                    if collapsed.kind == Kind::Leaf {
+                        collapsed.expand_leaf();
+                    }
                     scratch_used = true;
                     match collapsed.kind {
                         Kind::Empty => return Err(()),
@@ -1006,7 +1133,7 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
                         },
                     }
                 }
-                _ => Folded::Encoded(encode_branch(interner, &line.children)?),
+                _ => Folded::Encoded(line.encode_children(interner)?),
             },
         };
         let line_parent_slot = line.parent_slot;
@@ -1031,15 +1158,18 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
                 parent.modified = true;
                 match parent.kind {
                     Kind::Branch => {
-                        let slot = &mut parent.children[line_parent_slot as usize];
+                        let slot = parent.branch_child(line_parent_slot as usize);
                         debug_assert!(slot.is_pending() || slot.is_empty() == false);
                         match folded {
                             Folded::Empty => {
-                                *slot = ChildRef::EMPTY;
+                                parent.set_branch_child(line_parent_slot as usize, ChildRef::EMPTY);
                                 parent.num_children -= 1;
                             }
                             Folded::Encoded(encoding) => {
-                                *slot = make_ref(encoding, interner, hasher)?;
+                                parent.set_branch_child(
+                                    line_parent_slot as usize,
+                                    make_ref(encoding, interner, hasher)?,
+                                );
                             }
                             Folded::Merged {
                                 is_leaf,
@@ -1052,7 +1182,10 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
                                     segment.as_slice(),
                                     payload,
                                 )?;
-                                *slot = make_ref(encoding, interner, hasher)?;
+                                parent.set_branch_child(
+                                    line_parent_slot as usize,
+                                    make_ref(encoding, interner, hasher)?,
+                                );
                             }
                         }
                     }
@@ -1114,6 +1247,75 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
         } else {
             hasher.update(self.root.key);
             Ok(*hasher.finalize_reset())
+        }
+    }
+}
+
+#[cfg(test)]
+mod dense_tests {
+    use super::super::interner::{BoxInternerCtor, InternerCtor};
+    use super::*;
+    use alloc::alloc::Global;
+
+    fn branch() -> [u8; 532] {
+        let mut raw = [0; 532];
+        raw[..3].copy_from_slice(&[0xf9, 2, 17]);
+        for i in 0..16 {
+            raw[3 + i * 33] = 0xa0;
+            raw[4 + i * 33..36 + i * 33].fill(i as u8);
+        }
+        raw[531] = 0x80;
+        raw
+    }
+
+    #[test]
+    fn dense_branch_tags_and_length() {
+        for offset in [0, 1, 2, 531]
+            .into_iter()
+            .chain((0..16).map(|i| 3 + i * 33))
+        {
+            let mut raw = branch();
+            raw[offset] = 0xff;
+            let mut line = Line::VACANT;
+            assert!(line.parse_into(&raw).is_err());
+        }
+        let raw = branch();
+        let mut line = Line::VACANT;
+        assert!(line.parse_into(&raw[..531]).is_err());
+        assert!(line.parse_into(&[&raw[..], &[0]].concat()).is_err());
+    }
+
+    #[test]
+    fn patch_and_expand_dense_branch() {
+        let raw = branch();
+        let mut item = [0xcc; 33];
+        item[0] = 0xa0;
+        let mut line = Line::VACANT;
+        line.parse_into(&raw).unwrap();
+        let mut interner = BoxInternerCtor::make_interner_with_capacity_in(20000, Global);
+        let mut children =
+            core::array::from_fn(|i| ChildRef::from_piece(&raw[3 + i * 33..36 + i * 33]).unwrap());
+        for i in [0, 15, 2, 5, 4, 9, 10, 11, 12, 8, 7, 3, 14, 6, 13, 1] {
+            let next = ChildRef::from_piece(&item).unwrap();
+            children[i] = next;
+            line.set_branch_child(i, next);
+            assert_eq!(
+                line.encode_children(&mut interner).unwrap(),
+                encode_branch(&mut interner, &children).unwrap()
+            );
+        }
+        for replacement in [
+            ChildRef::EMPTY,
+            ChildRef::from_piece(&[0xc2, 1, 2]).unwrap(),
+        ] {
+            line.parse_into(&raw).unwrap();
+            let kept = ChildRef::from_piece(&item).unwrap();
+            line.set_branch_child(3, kept);
+            line.set_branch_child(5, replacement);
+            assert!(line.value.is_empty());
+            assert_eq!(line.children[3].key, item);
+            assert_eq!(line.children[5].key, replacement.key);
+            assert_eq!(line.children[14].key, &raw[465..498]);
         }
     }
 }

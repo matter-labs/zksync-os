@@ -421,6 +421,9 @@ impl EthereumStoragePersister {
         let mut slot_updates =
             Vec::<SlotUpdate, A>::with_capacity_in(storage_cache.num_accesses(), allocator.clone());
 
+        #[cfg(not(target_arch = "riscv64"))]
+        let mut order = Vec::<usize, A>::new_in(allocator.clone());
+
         for (address_index, active_address) in addresses.iter().enumerate() {
             let active_address = *active_address;
             let address_index = address_index as u32;
@@ -459,7 +462,12 @@ impl EthereumStoragePersister {
             if slot_updates.is_empty() {
                 continue;
             }
-            slot_updates.sort_unstable_by_key(|update| update.key);
+            #[cfg(not(target_arch = "riscv64"))]
+            {
+                order.clear();
+                order.extend(0..slot_updates.len());
+                order.sort_unstable_by_key(|&i| slot_updates[i].key);
+            }
 
             let _ = logger.write_fmt(format_args!(
                 "Processing {} storage accesses for address 0x{:040x}\n",
@@ -480,7 +488,19 @@ impl EthereumStoragePersister {
             reusable_mpt = reusable_mpt.reinit_with_root(initial_root.as_u8_array());
 
             let mut any_mutation = false;
-            for update in slot_updates.iter() {
+            // Exactly n in-range indices and strictly increasing seek keys imply a permutation.
+            for _position in 0..slot_updates.len() {
+                #[cfg(not(target_arch = "riscv64"))]
+                let index = {
+                    let i = order[_position];
+                    preimage_oracle.0.record_trie_index(i);
+                    i
+                };
+                #[cfg(target_arch = "riscv64")]
+                let index = preimage_oracle.0.read_scalar()? as usize;
+                let update = slot_updates
+                    .get(index)
+                    .ok_or_else(|| internal_error!("invalid trie update index"))?;
                 let existing = reusable_mpt
                     .seek(update.key, &mut preimage_oracle, &mut hasher)
                     .map_err(|_| internal_error!("failed to get initial value in MPT"))?;
@@ -557,9 +577,26 @@ impl EthereumStoragePersister {
             let key = TrieKey::from_hash(&hasher.finalize_reset());
             account_updates.push((key, addr, record));
         }
-        account_updates.sort_unstable_by_key(|(key, _, _)| *key);
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            order.clear();
+            order.extend(0..account_updates.len());
+            order.sort_unstable_by_key(|&i| account_updates[i].0);
+        }
 
-        for (key, addr, record) in account_updates.iter() {
+        // Exactly n in-range indices and strictly increasing seek keys imply a permutation.
+        for _position in 0..account_updates.len() {
+            #[cfg(not(target_arch = "riscv64"))]
+            let index = {
+                let i = order[_position];
+                preimage_oracle.0.record_trie_index(i);
+                i
+            };
+            #[cfg(target_arch = "riscv64")]
+            let index = preimage_oracle.0.read_scalar()? as usize;
+            let (key, addr, record) = account_updates
+                .get(index)
+                .ok_or_else(|| internal_error!("invalid trie update index"))?;
             let key_properties = record.key_properties();
             let initial = record.initial();
             let current = record.current();
