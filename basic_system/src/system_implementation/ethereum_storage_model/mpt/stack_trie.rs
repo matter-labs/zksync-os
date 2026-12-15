@@ -233,6 +233,8 @@ struct Line<'a> {
     child: ChildRef<'a>,
     /// Branch
     children: [ChildRef<'a>; 16],
+    #[cfg(all(target_arch = "riscv64", feature = "keccak-call"))]
+    prefix: DensePrefix,
 }
 
 impl<'a> Line<'a> {
@@ -248,6 +250,8 @@ impl<'a> Line<'a> {
         value: &[],
         child: ChildRef::EMPTY,
         children: [ChildRef::EMPTY; 16],
+        #[cfg(all(target_arch = "riscv64", feature = "keccak-call"))]
+        prefix: DensePrefix::EMPTY,
     };
 
     fn expand_leaf(&mut self) {
@@ -569,44 +573,67 @@ fn make_ref<'a, I: Interner<'a> + 'a>(
         hasher.update(encoding);
         let hash = hasher.finalize_reset();
         let hash: &[u8; 32] = &hash;
-        if I::SUPPORTS_WORD_LEVEL_INTERNING {
-            // The 33-byte reference is laid out so that the hash starts on a word boundary:
-            // the prefix is the last byte of the first word, and the hash is copied by words.
-            let mut buffer = interner.get_word_buffer(1 + 32 / WORD)?;
-            buffer.write_word((0x80 + 32) << ((WORD - 1) * 8));
-            if hash.as_ptr().addr().is_multiple_of(WORD) {
-                for i in 0..32 / WORD {
-                    // SAFETY: an aligned word of the hash
-                    buffer.write_word(unsafe { hash.as_ptr().cast::<usize>().add(i).read() });
-                }
-            } else {
-                for chunk in hash.as_chunks::<WORD>().0 {
-                    buffer.write_word(usize::from_le_bytes(*chunk));
-                }
-            }
-            Ok(ChildRef {
-                key: &buffer.flush_as_bytes(WORD + 32)[WORD - 1..],
-                encoding,
-            })
-        } else {
-            let mut buffer = interner.get_buffer(33)?;
-            buffer.write_byte(0x80 + 32);
-            buffer.write_slice(hash);
-            Ok(ChildRef {
-                key: buffer.flush(),
-                encoding,
-            })
-        }
+        hashed_ref(encoding, interner, hash)
     } else {
+        Ok(ChildRef { key: encoding, encoding })
+    }
+}
+
+fn hashed_ref<'a, I: Interner<'a> + 'a>(
+    encoding: &'a [u8],
+    interner: &mut I,
+    hash: &[u8; 32],
+) -> Result<ChildRef<'a>, ()> {
+    if I::SUPPORTS_WORD_LEVEL_INTERNING {
+        // The 33-byte reference is laid out so that the hash starts on a word boundary:
+        // the prefix is the last byte of the first word, and the hash is copied by words.
+        let mut buffer = interner.get_word_buffer(1 + 32 / WORD)?;
+        buffer.write_word((0x80 + 32) << ((WORD - 1) * 8));
+        if hash.as_ptr().addr().is_multiple_of(WORD) {
+            for i in 0..32 / WORD {
+                // SAFETY: an aligned word of the hash
+                buffer.write_word(unsafe { hash.as_ptr().cast::<usize>().add(i).read() });
+            }
+        } else {
+            for chunk in hash.as_chunks::<WORD>().0 {
+                buffer.write_word(usize::from_le_bytes(*chunk));
+            }
+        }
         Ok(ChildRef {
-            key: encoding,
+            key: &buffer.flush_as_bytes(WORD + 32)[WORD - 1..],
+            encoding,
+        })
+    } else {
+        let mut buffer = interner.get_buffer(33)?;
+        buffer.write_byte(0x80 + 32);
+        buffer.write_slice(hash);
+        Ok(ChildRef {
+            key: buffer.flush(),
             encoding,
         })
     }
 }
 
+fn folded_ref<'a, I: Interner<'a> + 'a>(
+    _line: &mut Line<'a>,
+    encoding: &'a [u8],
+    interner: &mut I,
+    hasher: &mut impl MiniDigest<HashOutput: core::ops::Deref<Target = [u8; 32]>>,
+) -> Result<ChildRef<'a>, ()> {
+    #[cfg(all(target_arch = "riscv64", feature = "keccak-call"))]
+    if _line.kind == Kind::Branch && !_line.value.is_empty() {
+        use crypto::sha3::{Assembly, KeccakF1600};
+        if let Some(hash) = _line.prefix.resume(_line.changed, encoding, Assembly::permute) {
+            return hashed_ref(encoding, interner, &hash);
+        }
+    }
+    make_ref(encoding, interner, hasher)
+}
+
 /// Full encoding of the referenced node, verified against the hash if it comes from the oracle
 fn resolve_child<'a>(
+    #[cfg(all(target_arch = "riscv64", feature = "keccak-call"))]
+    prefix: Option<&mut DensePrefix>,
     child: ChildRef<'a>,
     preimages_oracle: &mut impl PreimagesOracle,
     interner: &mut (impl Interner<'a> + 'a),
@@ -624,10 +651,12 @@ fn resolve_child<'a>(
         // the hash sits at any address inside the parent's encoding: it is read into aligned
         // words once, for the query and for the comparison (a word-wise one)
         let hash = Bytes32::from_array_ref(hash);
-        let raw = preimages_oracle.provide_preimage(hash.as_u8_array_ref(), interner)?;
-        hasher.update(raw);
-        let recomputed = hasher.finalize_reset();
-        if Bytes32::from_array_ref(&recomputed) != hash {
+        let (raw, recomputed) = preimages_oracle.preimage_and_digest(
+            &hash, interner, hasher,
+            #[cfg(all(target_arch = "riscv64", feature = "keccak-call"))]
+            prefix,
+        )?;
+        if recomputed != hash {
             return Err(());
         }
 
@@ -783,7 +812,17 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
         interner: &mut (impl Interner<'a> + 'a),
         hasher: &mut impl MiniDigest<HashOutput: core::ops::Deref<Target = [u8; 32]>>,
     ) -> Result<(), ()> {
-        let raw = resolve_child(child, preimages_oracle, interner, hasher)?;
+        #[cfg(all(target_arch = "riscv64", feature = "keccak-call"))]
+        let prefix = {
+            let line = self.lines.get_mut(self.num_lines).ok_or(())?;
+            line.prefix.valid = false;
+            &mut line.prefix
+        };
+        let raw = resolve_child(
+            #[cfg(all(target_arch = "riscv64", feature = "keccak-call"))]
+            Some(prefix),
+            child, preimages_oracle, interner, hasher,
+        )?;
         let line = self.push_slot(depth, parent_slot, false)?;
         line.parse_into(raw)?;
         line.validate()
@@ -1063,7 +1102,7 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
         let (parents, top) = self.lines.split_at_mut(self.num_lines - 1);
         // the slots above the top are free and serve as scratch space
         let (line, scratch) = top.split_at_mut(1);
-        let line = &line[0];
+        let line = &mut line[0];
         let mut scratch_used = false;
         if line.modified == false {
             // parent still references it by the original key
@@ -1104,7 +1143,11 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
                         .find(|(_, child)| child.is_empty() == false)
                         .ok_or(())?;
                     let nibble = nibble as u8;
-                    let raw = resolve_child(*child, preimages_oracle, interner, hasher)?;
+                    let raw = resolve_child(
+                        #[cfg(all(target_arch = "riscv64", feature = "keccak-call"))]
+                        None,
+                        *child, preimages_oracle, interner, hasher,
+                    )?;
                     // parse the remaining child into the free slot above the top
                     let Some(collapsed) = scratch.first_mut() else {
                         return Err(());
@@ -1142,7 +1185,7 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
             None => {
                 self.root = match folded {
                     Folded::Empty => ChildRef::EMPTY,
-                    Folded::Encoded(encoding) => make_ref(encoding, interner, hasher)?,
+                    Folded::Encoded(encoding) => folded_ref(line, encoding, interner, hasher)?,
                     Folded::Merged {
                         is_leaf,
                         segment,
@@ -1168,7 +1211,7 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
                             Folded::Encoded(encoding) => {
                                 parent.set_branch_child(
                                     line_parent_slot as usize,
-                                    make_ref(encoding, interner, hasher)?,
+                                    folded_ref(line, encoding, interner, hasher)?,
                                 );
                             }
                             Folded::Merged {
@@ -1194,7 +1237,7 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
                             parent.child = ChildRef::EMPTY;
                         }
                         Folded::Encoded(encoding) => {
-                            parent.child = make_ref(encoding, interner, hasher)?;
+                            parent.child = folded_ref(line, encoding, interner, hasher)?;
                         }
                         Folded::Merged {
                             is_leaf,

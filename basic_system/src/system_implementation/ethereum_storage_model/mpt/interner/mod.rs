@@ -165,6 +165,7 @@ impl<'a> WordBuffer for MaybeUninitWordBuffer<'a> {
 }
 
 impl<'a> InterningWordBuffer<'a> for MaybeUninitWordBuffer<'a> {
+    #[inline(always)]
     fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<usize>] {
         &mut self.buffer[self.num_written..]
     }

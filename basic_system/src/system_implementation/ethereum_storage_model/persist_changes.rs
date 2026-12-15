@@ -58,7 +58,123 @@ impl DynamicOracleQuery for MptPreimageWordsQuery {
 
 const LEAF_VALUE_PRE_ENCODING_MAX_LEN: usize = 34;
 
+#[cfg(all(target_arch = "riscv64", feature = "keccak-call"))]
+#[inline(always)]
+fn read_and_hash(
+    buffer: &mut [MaybeUninit<usize>],
+    len: usize,
+    mut read: impl FnMut() -> Result<u64, ()>,
+    mut permute: impl FnMut(&mut [u64; 25]),
+) -> Result<[u8; 32], ()> {
+    const { assert!(usize::BITS == 64) };
+    if buffer.len() != len.div_ceil(8) {
+        return Err(());
+    }
+
+    let (whole, partial) = buffer.split_at_mut(len / 8);
+    let mut state;
+    let mut tail;
+    if let Some((first, rest)) = whole.split_first_chunk_mut::<17>() {
+        // The first rate overwrites zero lanes. Start with its words directly.
+        macro_rules! word {
+            ($i:literal) => {{
+                let word = read()?;
+                first[$i].write(word as usize);
+                word
+            }};
+        }
+        state = [
+            word!(0), word!(1), word!(2), word!(3), word!(4), word!(5),
+            word!(6), word!(7), word!(8), word!(9), word!(10), word!(11),
+            word!(12), word!(13), word!(14), word!(15), word!(16),
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        permute(&mut state);
+        tail = rest;
+        while tail.len() >= 17 {
+            let (block, next) = tail.split_at_mut(17);
+            for lane in 0..17 {
+                let word = read()?;
+                block[lane].write(word as usize);
+                state[lane] ^= word;
+            }
+            permute(&mut state);
+            tail = next;
+        }
+    } else {
+        state = [0; 25];
+        tail = whole;
+    }
+
+    // A full branch leaves 124 bytes after three rates.
+    if let Some(full) = tail.first_chunk_mut::<15>() {
+        for lane in 0..15 {
+            let word = read()?;
+            full[lane].write(word as usize);
+            state[lane] ^= word;
+        }
+        if tail.len() == 16 {
+            let word = read()?;
+            tail[15].write(word as usize);
+            state[15] ^= word;
+        }
+    } else {
+        for (lane, slot) in tail.iter_mut().enumerate() {
+            let word = read()?;
+            slot.write(word as usize);
+            state[lane] ^= word;
+        }
+    }
+
+    // The unused bytes of the last advice word are untrusted. Only the exact
+    // RLP byte string enters Keccak, with Ethereum's 0x01 domain suffix.
+    let suffix = 1u64 << (8 * (len % 8));
+    let mut last = suffix;
+    if let [slot] = partial {
+        let word = read()?;
+        slot.write(word as usize);
+        last |= word & (suffix - 1);
+    }
+    state[tail.len()] ^= last;
+    state[16] ^= 1 << 63;
+    permute(&mut state);
+    let [a, b, c, d, ..] = state;
+    Ok(*[a, b, c, d].map(u64::to_le_bytes).as_flattened().first_chunk().unwrap())
+}
+
 impl<'o, O: IOOracle> PreimagesOracle for OracleProxy<'o, O> {
+    #[cfg(all(target_arch = "riscv64", feature = "keccak-call"))]
+    #[inline(always)]
+    fn preimage_and_digest<'a, I: super::Interner<'a> + 'a>(
+        &mut self,
+        key: &Bytes32,
+        interner: &mut I,
+        _hasher: &mut impl MiniDigest<HashOutput: core::ops::Deref<Target = [u8; 32]>>,
+        prefix: Option<&mut super::mpt::DensePrefix>,
+    ) -> Result<(&'a [u8], Bytes32), ()> {
+        use crypto::sha3::{Assembly, KeccakF1600};
+        const { assert!(crypto::sha3::COMPLEMENTED_LANES == 0) };
+        let len = MptPreimageByteLenQuery::get(self.0, key).map_err(|_| ())? as usize;
+        self.0.send_continuous(ETHEREUM_MPT_PREIMAGE_WORDS_QUERY_ID, key).map_err(|_| ())?;
+        let words = self.0.read_response_len().map_err(|_| ())?;
+        if words != len.div_ceil(8) {
+            return Err(());
+        }
+        let mut buffer = interner.get_word_buffer(words)?;
+        let read = || self.0.read_scalar().map_err(|_| ());
+        let capacity = buffer.spare_capacity_mut();
+        let digest = if let (532, Some(prefix)) = (len, prefix) {
+            prefix.read(capacity, read, Assembly::permute)?
+        } else {
+            read_and_hash(capacity, len, read, Assembly::permute)?
+        };
+        self.0.finish_query().map_err(|_| ())?;
+        // SAFETY: Both readers initialized every word, including any partial final word.
+        unsafe { buffer.set_word_len(words) };
+        Ok((buffer.flush_as_bytes(len), Bytes32::from_array(digest)))
+    }
+
+
     fn provide_preimage<'a, I: super::Interner<'a> + 'a>(
         &mut self,
         key: &[u8; 32],
