@@ -86,6 +86,45 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         self.stack.push_zero()
     }
 
+    /// Fold (1 << n) - 1 for every one-byte width. All three intermediate
+    /// pushes must fit. Exceptional prefixes execute one instruction at a time.
+    #[inline(always)]
+    pub fn push1(&mut self) -> InstructionResult {
+        use core::any::TypeId;
+        use zk_ee::reference_implementations::GasOnlyResources;
+        if FUSE_JUMPS && S::CODE_IS_PADDED
+            && TypeId::of::<S::Resources>() == TypeId::of::<GasOnlyResources>()
+        {
+            const { assert!(crate::CODE_PADDING_BYTES >= 7) }
+            const GAS: u64 = 5 * gas_constants::VERYLOW;
+            // SAFETY: the next seven bytes are in the code or its STOP padding.
+            let p = unsafe { &*self.ip.cast::<[u8; 7]>() };
+            if p[0] == 1
+                && p[1] == opcodes::PUSH1
+                && p[2] == 1
+                && p[3] == opcodes::PUSH1
+                && p[5] == opcodes::SHL
+                && p[6] == opcodes::SUB
+                && self.stack.depth <= crate::STACK_SIZE - 3
+                && self.gas_left() >= GAS
+            {
+                super::hot::spend_gas(&mut self.resources, GAS)?;
+                self.ip = self.ip.wrapping_add(7);
+                let width = p[4];
+                let partial = (1u64 << (width & 63)) - 1;
+                let full = u64::MAX;
+                let limbs = match width >> 6 {
+                    0 => [partial, 0, 0, 0],
+                    1 => [full, partial, 0, 0],
+                    2 => [full, full, partial, 0],
+                    _ => [full, full, full, partial],
+                };
+                return self.stack.push(&U256::from_limbs(limbs));
+            }
+        }
+        self.push_small::<1>()
+    }
+
     /// PUSH1..=PUSH8: the immediate is assembled into a `u64`. The pointer is advanced first
     /// and the bytes are read behind it, so only one code register is live. (Storing the
     /// bytes straight into a zeroed slot measured the same; the cost is the zeroing
@@ -203,6 +242,49 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         self.stack.swap::<N>()
     }
 
+    // A one-result return leaves the original top in the destination
+    // slot. The two swaps move the destination above the surviving value
+    // before the intervening words are popped.
+    #[inline(always)]
+    pub fn return_jump<const N: usize>(&mut self, cold: &ColdFrameParts<'_, S>) -> InstructionResult {
+        use core::any::TypeId;
+        use zk_ee::reference_implementations::GasOnlyResources;
+        if FUSE_JUMPS && S::CODE_IS_PADDED
+            && TypeId::of::<S::Resources>() == TypeId::of::<GasOnlyResources>()
+        {
+            const { assert!(N >= 1 && N <= 16 && crate::CODE_PADDING_BYTES >= 17) }
+            // SAFETY: the next 17 bytes are in the code or its STOP padding.
+            let p = unsafe { &*self.ip.cast::<[u8; 17]>() };
+            let (matches, skip, cost) = if N == 1 {
+                (p[0] == opcodes::JUMP, 1, gas_constants::VERYLOW + gas_constants::MID)
+            } else {
+                (
+                    p[0] == opcodes::SWAP1 + N as u8 - 2
+                        && p[N] == opcodes::JUMP
+                        && p[1..N].iter().all(|&op| op == opcodes::POP),
+                    N + 1,
+                    2 * gas_constants::VERYLOW + (N as u64 - 1) * gas_constants::BASE + gas_constants::MID,
+                )
+            };
+            // Only gas is metered here. Leave partial execution and stack
+            // underflow to the original handlers.
+            if matches && self.stack.depth > N && self.gas_left() >= cost {
+                super::hot::spend_gas(&mut self.resources, cost)?;
+                self.ip = self.ip.wrapping_add(skip);
+                let top = self.stack.sp.wrapping_sub(1);
+                self.stack.sp = self.stack.sp.wrapping_sub(N);
+                self.stack.depth -= N;
+                let slot = self.stack.top_mut()?;
+                let dest = cast_to_usize(slot, EvmError::InvalidJump.into());
+                // SAFETY: the stack had N+1 initialized words. The previous
+                // top is still initialized and disjoint from the destination.
+                unsafe { U256::write_into_ptr_unchecked(slot, &*top) };
+                return self.jump_to(cold, dest?);
+            }
+        }
+        self.swap_op::<N>()
+    }
+
     // --- arithmetic without the oracle ---------------------------------------------------
 
     #[cfg_attr(not(opcode_profile), inline(always))]
@@ -275,6 +357,36 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         }
         Self::write_bool(self.stack.top_mut()?, value);
         Ok(())
+    }
+
+    /// Check the constant comparison and jump as a unit. The gas and
+    /// transient stack checks leave every exceptional prefix to single stepping.
+    #[inline(always)]
+    pub fn selector_jump(&mut self, cold: &ColdFrameParts<'_, S>) -> InstructionResult {
+        use core::any::TypeId;
+        use zk_ee::reference_implementations::GasOnlyResources;
+        if FUSE_JUMPS && S::CODE_IS_PADDED
+            && TypeId::of::<S::Resources>() == TypeId::of::<GasOnlyResources>()
+        {
+            const { assert!(crate::CODE_PADDING_BYTES >= 10) }
+            const GAS: u64 = 4 * gas_constants::VERYLOW + gas_constants::HIGH;
+            // SAFETY: the next 10 bytes are in the code or its STOP padding.
+            let p = unsafe { &*self.ip.cast::<[u8; 10]>() };
+            if p[0] == opcodes::PUSH4 && p[5] == opcodes::EQ && p[6] == opcodes::PUSH2 && p[9] == opcodes::JUMPI
+                && self.stack.depth.wrapping_sub(1) < crate::STACK_SIZE - 2
+                && self.gas_left() >= GAS
+            {
+                super::hot::spend_gas(&mut self.resources, GAS)?;
+                self.ip = self.ip.wrapping_add(10);
+                let operand = self.stack.top_mut()?;
+                let expected = u32::from_be_bytes([p[1], p[2], p[3], p[4]]);
+                if operand.try_to_u32() == Some(expected) {
+                    return self.jump_to(cold, u16::from_be_bytes([p[7], p[8]]) as usize);
+                }
+                return Ok(());
+            }
+        }
+        self.dup_op::<1>()
     }
 
     // --- comparison and bitwise ----------------------------------------------------------
@@ -568,6 +680,29 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         self.stack.push_u64(pc as u64)
     }
 
+    #[inline(never)]
+    unsafe fn read_unaligned_word(src: *const u8, top: *mut U256) {
+        // SAFETY: the caller checked that the heap covers the full input word.
+        unsafe { read_be_word(src, top) }
+    }
+
+    /// The caller supplies an initialized stack word and a disjoint,
+    /// eight-byte-aligned destination writable for 32 bytes.
+    #[inline(always)]
+    unsafe fn write_aligned_word(value: *const U256, dst: *mut u8) {
+        let ptr = dst.cast::<u64>();
+        for i in 0..4 {
+            // SAFETY: the two disjoint words cover all four aligned lanes.
+            unsafe { ptr.add(i).write(value.cast::<u64>().add(3 - i).read().to_be()) };
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn write_unaligned_word(value: *mut U256, dst: *mut u8) {
+        // SAFETY: the popped value is scratch and the heap covers the full output word.
+        unsafe { write_be_word(value, dst) }
+    }
+
     // --- memory --------------------------------------------------------------------------
 
     /// Makes sure the heap covers `..max_offset` (the end of the accessed range, computed
@@ -585,10 +720,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
             if FUSE_JUMPS && len <= u32::MAX as usize - 63 && max_offset <= len + 32 {
                 let new_len = len + 32;
                 super::hot::pay_for_memory_growth(
-                    &mut self.resources,
-                    &mut cold.gas_paid_for_heap_growth,
-                    len,
-                    new_len,
+                    &mut self.resources, &mut cold.gas_paid_for_heap_growth, len, new_len,
                 )?;
                 if new_len >= cold.heap.capacity() {
                     return Err(ExitCode::EvmError(EvmError::OutOfGas));
@@ -612,6 +744,28 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         }
     }
 
+    #[inline(always)]
+    fn word_end(index: usize) -> usize {
+        if FUSE_JUMPS {
+            // The proving path rejects indices above u32::MAX before expansion.
+            index + 32
+        } else {
+            index.saturating_add(32)
+        }
+    }
+
+    #[inline(always)]
+    fn heap_index(value: &U256) -> Result<usize, ExitCode> {
+        if FUSE_JUMPS {
+            let &[lo, b, c, d] = value.as_limbs();
+            if ((lo >> 32) | b | c | d) == 0 {
+                return Ok(lo as usize);
+            }
+            return Err(EvmError::InvalidOperandOOG.into());
+        }
+        cast_to_usize(value, EvmError::InvalidOperandOOG.into())
+    }
+
     #[cfg_attr(not(opcode_profile), inline(always))]
     #[cfg_attr(opcode_profile, inline(never))]
     pub fn mload(&mut self, cold: &mut ColdFrameParts<'_, S>) -> InstructionResult {
@@ -622,10 +776,20 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         )?;
         let top = self.stack.top_ptr()?;
         // SAFETY: an initialized slot of the stack
-        let index = cast_to_usize(unsafe { &*top }, EvmError::InvalidOperandOOG.into())?;
-        self.ensure_heap(cold, index.saturating_add(32))?;
+        let index = Self::heap_index(unsafe { &*top })?;
+        self.ensure_heap(cold, Self::word_end(index))?;
         // SAFETY: the heap covers `index..index + 32`
-        unsafe { read_be_word(cold.heap.as_ptr().add(index), top) };
+        unsafe {
+            let src = cold.heap.as_ptr().add(index);
+            if FUSE_JUMPS && src.cast::<u64>().is_aligned() {
+                let ptr = src.cast::<u64>();
+                for i in 0..4 {
+                    top.cast::<u64>().add(3 - i).write(ptr.add(i).read().to_be());
+                }
+            } else {
+                Self::read_unaligned_word(src, top);
+            }
+        }
         Ok(())
     }
 
@@ -639,10 +803,26 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         )?;
         let (index, value) = self.stack.pop_2_ptr()?;
         // SAFETY: initialized slots of the stack, still valid after the pop
-        let index = cast_to_usize(unsafe { &*index }, EvmError::InvalidOperandOOG.into())?;
-        self.ensure_heap(cold, index.saturating_add(32))?;
+        let index = Self::heap_index(unsafe { &*index })?;
+        let end = Self::word_end(index);
+        if FUSE_JUMPS && end <= cold.heap.len() && index.is_multiple_of(8) {
+            // SAFETY: the initialized heap covers the destination and its
+            // base is word-aligned. The popped slot remains readable.
+            unsafe {
+                Self::write_aligned_word(value, cold.heap.as_mut_ptr().add(index));
+            }
+            return Ok(());
+        }
+        self.ensure_heap(cold, end)?;
         // SAFETY: the heap covers `index..index + 32`; the popped value slot is scratch
-        unsafe { write_be_word(value.cast_mut(), cold.heap.as_mut_ptr().add(index)) };
+        unsafe {
+            let dst = cold.heap.as_mut_ptr().add(index);
+            if FUSE_JUMPS && dst.cast::<u64>().is_aligned() {
+                Self::write_aligned_word(value, dst);
+            } else {
+                Self::write_unaligned_word(value.cast_mut(), dst);
+            }
+        }
         Ok(())
     }
 

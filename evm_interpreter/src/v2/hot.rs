@@ -25,6 +25,27 @@ pub(crate) struct StackTop {
 }
 
 impl StackTop {
+    #[inline(always)]
+    fn reserve_word(&mut self) {
+        #[cfg(all(proving_target, target_arch = "riscv64"))]
+        {
+            const { assert!(core::mem::size_of::<U256>() == 32) }
+            // SAFETY: one free stack word was checked by the caller.
+            // ADDI changes only the next-free pointer.
+            unsafe {
+                core::arch::asm!(
+                    "addi {sp}, {sp}, 32",
+                    sp = inout(reg) self.sp,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        #[cfg(not(all(proving_target, target_arch = "riscv64")))]
+        {
+            self.sp = self.sp.wrapping_add(1);
+        }
+    }
+
     /// Fails unless the stack holds at least `n` values
     #[inline(always)]
     fn require(&self, n: usize) -> InstructionResult {
@@ -41,7 +62,7 @@ impl StackTop {
         if self.depth >= STACK_SIZE {
             return Err(EvmError::StackOverflow.into());
         }
-        self.sp = self.sp.wrapping_add(1);
+        self.reserve_word();
         self.depth += 1;
         Ok(self.sp.wrapping_sub(1))
     }
@@ -215,7 +236,7 @@ impl StackTop {
                 EvmError::StackOverflow.into()
             });
         }
-        self.sp = self.sp.wrapping_add(1);
+        self.reserve_word();
         self.depth += 1;
         // SAFETY: the source is an initialized slot, the destination is the slot just
         // reserved; both are in the stack buffer, which is in RAM
@@ -357,6 +378,20 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
     #[cfg(proving_target)]
     #[inline(always)]
     pub fn fetch_and_advance(&mut self) -> u8 {
+        #[cfg(target_arch = "riscv64")]
+        if S::CODE_IS_PADDED {
+            // SAFETY: the next opcode lies in the code or its STOP padding.
+            // ADDI advances the byte pointer in place without touching memory.
+            unsafe {
+                let opcode = self.ip.read();
+                core::arch::asm!(
+                    "addi {ip}, {ip}, 1",
+                    ip = inout(reg) self.ip,
+                    options(nostack, preserves_flags),
+                );
+                return opcode;
+            }
+        }
         self.ip = self.ip.wrapping_add(1);
         if S::CODE_IS_PADDED {
             // SAFETY: the code is followed by `CODE_PADDING_BYTES` zero bytes, and `ip`

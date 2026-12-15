@@ -44,7 +44,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
             #[cfg(all(proving_target, target_arch = "riscv64"))]
             // SAFETY: the empty block preserves the stack pointer and only constrains allocation.
             unsafe {
-                core::arch::asm!("", inout("s8") hot.stack.sp, options(nomem, nostack, preserves_flags));
+                core::arch::asm!("", inout("s8") hot.stack.sp, options(nostack, preserves_flags));
             }
             cycle_marker::opcode_start!();
 
@@ -66,6 +66,11 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                             );
                             *exit_code = Some(code);
                             break;
+                        }
+                        #[cfg(all(proving_target, target_arch = "riscv64"))]
+                        // SAFETY: the empty block preserves the stack pointer and only constrains allocation.
+                        unsafe {
+                            core::arch::asm!("", inout("s8") hot.stack.sp, options(nostack, preserves_flags));
                         }
                     }
                     #[cfg(not(proving_target))]
@@ -112,7 +117,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                 opcodes::GAS => arm!(hot.gas()),
                 opcodes::JUMPDEST => arm!(hot.jumpdest()),
                 opcodes::PUSH0 => arm!(hot.push0()),
-                opcodes::PUSH1 => arm!(hot.push_small::<1>()),
+                opcodes::PUSH1 => arm!(hot.push1()),
                 opcodes::PUSH2 => arm!(hot.push2(cold)),
                 opcodes::PUSH3 => arm!(hot.push_small::<3>()),
                 opcodes::PUSH4 => arm!(hot.push_small::<4>()),
@@ -144,7 +149,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                 opcodes::PUSH30 => arm!(hot.push_wide::<30>()),
                 opcodes::PUSH31 => arm!(hot.push_wide::<31>()),
                 opcodes::PUSH32 => arm!(hot.push_wide::<32>()),
-                opcodes::DUP1 => arm!(hot.dup_op::<1>()),
+                opcodes::DUP1 => arm!(hot.selector_jump(cold)),
                 opcodes::DUP2 => arm!(hot.dup_op::<2>()),
                 opcodes::DUP3 => arm!(hot.dup_op::<3>()),
                 opcodes::DUP4 => arm!(hot.dup_op::<4>()),
@@ -160,22 +165,22 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                 opcodes::DUP14 => arm!(hot.dup_op::<14>()),
                 opcodes::DUP15 => arm!(hot.dup_op::<15>()),
                 opcodes::DUP16 => arm!(hot.dup_op::<16>()),
-                opcodes::SWAP1 => arm!(hot.swap_op::<1>()),
-                opcodes::SWAP2 => arm!(hot.swap_op::<2>()),
-                opcodes::SWAP3 => arm!(hot.swap_op::<3>()),
-                opcodes::SWAP4 => arm!(hot.swap_op::<4>()),
-                opcodes::SWAP5 => arm!(hot.swap_op::<5>()),
-                opcodes::SWAP6 => arm!(hot.swap_op::<6>()),
-                opcodes::SWAP7 => arm!(hot.swap_op::<7>()),
-                opcodes::SWAP8 => arm!(hot.swap_op::<8>()),
-                opcodes::SWAP9 => arm!(hot.swap_op::<9>()),
-                opcodes::SWAP10 => arm!(hot.swap_op::<10>()),
-                opcodes::SWAP11 => arm!(hot.swap_op::<11>()),
-                opcodes::SWAP12 => arm!(hot.swap_op::<12>()),
-                opcodes::SWAP13 => arm!(hot.swap_op::<13>()),
-                opcodes::SWAP14 => arm!(hot.swap_op::<14>()),
-                opcodes::SWAP15 => arm!(hot.swap_op::<15>()),
-                opcodes::SWAP16 => arm!(hot.swap_op::<16>()),
+                opcodes::SWAP1 => arm!(hot.return_jump::<1>(cold)),
+                opcodes::SWAP2 => arm!(hot.return_jump::<2>(cold)),
+                opcodes::SWAP3 => arm!(hot.return_jump::<3>(cold)),
+                opcodes::SWAP4 => arm!(hot.return_jump::<4>(cold)),
+                opcodes::SWAP5 => arm!(hot.return_jump::<5>(cold)),
+                opcodes::SWAP6 => arm!(hot.return_jump::<6>(cold)),
+                opcodes::SWAP7 => arm!(hot.return_jump::<7>(cold)),
+                opcodes::SWAP8 => arm!(hot.return_jump::<8>(cold)),
+                opcodes::SWAP9 => arm!(hot.return_jump::<9>(cold)),
+                opcodes::SWAP10 => arm!(hot.return_jump::<10>(cold)),
+                opcodes::SWAP11 => arm!(hot.return_jump::<11>(cold)),
+                opcodes::SWAP12 => arm!(hot.return_jump::<12>(cold)),
+                opcodes::SWAP13 => arm!(hot.return_jump::<13>(cold)),
+                opcodes::SWAP14 => arm!(hot.return_jump::<14>(cold)),
+                opcodes::SWAP15 => arm!(hot.return_jump::<15>(cold)),
+                opcodes::SWAP16 => arm!(hot.return_jump::<16>(cold)),
 
                 opcodes::ADDMOD => arm!(hot.addmod(env)),
                 opcodes::MULMOD => arm!(hot.mulmod(env)),
