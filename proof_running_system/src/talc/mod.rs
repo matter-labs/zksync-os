@@ -14,11 +14,126 @@ pub fn is_aligned_to(ptr: *mut u8, align: usize) -> bool {
 
 const RELEASE_LOCK_ON_REALLOC_LIMIT: usize = 0x10000;
 
-pub struct TalcWrapper(pub(crate) UnsafeCell<Talc<ClaimOnOom>>);
+#[cfg(target_arch = "riscv64")]
+mod reuse {
+    use super::*;
+    use core::cell::Cell;
+
+    // A separate bin keeps the EVM stack from displacing small allocations.
+    const STACK: usize = core::mem::size_of::<[u256::U256; evm_interpreter::STACK_SIZE]>();
+    const SMALL: usize = 512;
+    const BINS: usize = 32;
+    const DEPTH: usize = 4;
+    type Entry = Cell<Option<(NonNull<u8>, Layout)>>;
+
+    // Only the occupied prefix contains owned allocations. Values above len
+    // may be stale and are overwritten before the prefix grows.
+    struct Bin {
+        len: Cell<usize>,
+        entries: [Entry; DEPTH],
+    }
+
+    pub(super) struct Pool([Bin; BINS + 1]);
+
+    impl Pool {
+        pub(super) const fn new() -> Self {
+            Self(
+                [const {
+                    Bin {
+                        len: Cell::new(0),
+                        entries: [const { Cell::new(None) }; DEPTH],
+                    }
+                }; BINS + 1],
+            )
+        }
+
+        #[inline(always)]
+        fn bin(&self, n: usize) -> Option<&Bin> {
+            if n <= SMALL {
+                Some(&self.0[(n ^ (n >> 3) ^ (n >> 6)) & (BINS - 1)])
+            } else if n == STACK {
+                Some(&self.0[BINS])
+            } else {
+                None
+            }
+        }
+
+        #[inline(always)]
+        pub(super) fn take(&self, layout: Layout) -> Option<NonNull<u8>> {
+            let bin = self.bin(layout.size())?;
+            let i = bin.len.get().checked_sub(1)?;
+            let (ptr, original) = bin.entries[i].get()?;
+            if layout != original {
+                return None;
+            }
+            bin.len.set(i);
+            Some(ptr)
+        }
+
+        #[inline(always)]
+        pub(super) fn put(&self, ptr: NonNull<u8>, layout: Layout) -> bool {
+            if let Some(bin) = self.bin(layout.size()) {
+                let i = bin.len.get();
+                if i < DEPTH {
+                    bin.entries[i].set(Some((ptr, layout)));
+                    bin.len.set(i + 1);
+                    return true;
+                }
+            }
+            false
+        }
+
+        #[cold]
+        pub(super) fn drain(&self, talc: &mut Talc<ClaimOnOom>) {
+            for bin in &self.0 {
+                for entry in &bin.entries[..bin.len.replace(0)] {
+                    let (ptr, layout) = entry.take().unwrap();
+                    // SAFETY: The occupied prefix owns live Talc allocations
+                    // with their original layouts. No caller still owns one.
+                    unsafe { talc.free(ptr, layout) };
+                }
+            }
+        }
+    }
+}
+
+pub struct TalcWrapper(
+    pub(crate) UnsafeCell<Talc<ClaimOnOom>>,
+    #[cfg(target_arch = "riscv64")] reuse::Pool,
+);
 
 impl TalcWrapper {
     pub fn new(inner: Talc<ClaimOnOom>) -> Self {
-        Self(UnsafeCell::new(inner))
+        Self(
+            UnsafeCell::new(inner),
+            #[cfg(target_arch = "riscv64")]
+            reuse::Pool::new(),
+        )
+    }
+
+    /// # Safety
+    /// The layout must have nonzero size.
+    #[cfg_attr(target_arch = "riscv64", inline(never))]
+    unsafe fn fresh(&self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
+        // SAFETY: Allocation is serialized by the single-threaded guest.
+        let talc = unsafe { self.quasi_lock() };
+        // SAFETY: The requested size is nonzero.
+        let result = unsafe { talc.malloc(layout) };
+        #[cfg(target_arch = "riscv64")]
+        let result = result.or_else(|_| {
+            self.1.drain(talc);
+            // SAFETY: Retry the same nonzero layout after returning all cached blocks.
+            unsafe { talc.malloc(layout) }
+        });
+        result.map_err(|_| AllocError)
+    }
+
+    /// # Safety
+    /// The pointer must be live in this allocator and match the layout.
+    #[cfg_attr(target_arch = "riscv64", inline(never))]
+    unsafe fn release(&self, ptr: NonNull<u8>, layout: Layout) {
+        // SAFETY: The caller returns a live allocation and its matching layout.
+        unsafe { self.quasi_lock().free(ptr, layout) }
     }
 
     #[allow(clippy::mut_from_ref)]
@@ -99,7 +214,12 @@ unsafe impl core::alloc::Allocator for TalcWrapper {
             return Ok(NonNull::slice_from_raw_parts(NonNull::dangling(), 0));
         }
 
-        let ptr = unsafe { self.quasi_lock().malloc(layout).map_err(|_| AllocError) }?;
+        #[cfg(target_arch = "riscv64")]
+        if let Some(ptr) = self.1.take(layout) {
+            return Ok(NonNull::slice_from_raw_parts(ptr, layout.size()));
+        }
+        // SAFETY: Zero-size layouts returned above.
+        let ptr = unsafe { self.fresh(layout) }?;
         assert!(
             ptr.is_aligned_to(layout.align()),
             "allocated ptr {ptr:?} with non-matching layout {layout:?}"
@@ -114,7 +234,12 @@ unsafe impl core::alloc::Allocator for TalcWrapper {
                 ptr.is_aligned_to(layout.align()),
                 "trying to deallocate ptr {ptr:?} with non-matching layout {layout:?}"
             );
-            self.quasi_lock().free(ptr, layout);
+            #[cfg(target_arch = "riscv64")]
+            if self.1.put(ptr, layout) {
+                return;
+            }
+            // SAFETY: The caller returned ownership with the allocation layout.
+            unsafe { self.release(ptr, layout) };
         }
     }
 
@@ -266,6 +391,11 @@ pub unsafe fn create_talc_allocator_wrapper(
     lower_bound: *mut usize,
     upper_bound: *mut usize,
 ) {
+    #[cfg(target_arch = "riscv64")]
+    // SAFETY: The caller provided writable uninitialized storage for the wrapper.
+    unsafe {
+        addr_of_mut!((*dst).1).write(reuse::Pool::new())
+    };
     let unsafe_cell_addr = addr_of_mut!((*dst).0);
     // UnsafeCell is repr(transparent), so we can just cast a pointer
     create_talc_allocator(unsafe_cell_addr.cast(), lower_bound, upper_bound);
