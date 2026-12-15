@@ -60,7 +60,7 @@ const LEAF_VALUE_PRE_ENCODING_MAX_LEN: usize = 34;
 
 #[cfg(all(target_arch = "riscv64", feature = "keccak-call"))]
 #[inline(always)]
-fn read_and_hash(
+pub(super) fn read_and_hash<const ZERO_PAD: bool>(
     buffer: &mut [MaybeUninit<usize>],
     len: usize,
     mut read: impl FnMut() -> Result<u64, ()>,
@@ -127,13 +127,14 @@ fn read_and_hash(
     }
 
     // The unused bytes of the last advice word are untrusted. Only the exact
-    // RLP byte string enters Keccak, with Ethereum's 0x01 domain suffix.
+    // byte string enters Keccak, with Ethereum's 0x01 domain suffix.
     let suffix = 1u64 << (8 * (len % 8));
     let mut last = suffix;
     if let [slot] = partial {
         let word = read()?;
-        slot.write(word as usize);
-        last |= word & (suffix - 1);
+        let payload = word & (suffix - 1);
+        slot.write(if ZERO_PAD { payload } else { word } as usize);
+        last |= payload;
     }
     state[tail.len()] ^= last;
     state[16] ^= 1 << 63;
@@ -166,7 +167,7 @@ impl<'o, O: IOOracle> PreimagesOracle for OracleProxy<'o, O> {
         let digest = if let (532, Some(prefix)) = (len, prefix) {
             prefix.read(capacity, read, Assembly::permute)?
         } else {
-            read_and_hash(capacity, len, read, Assembly::permute)?
+            read_and_hash::<false>(capacity, len, read, Assembly::permute)?
         };
         self.0.finish_query().map_err(|_| ())?;
         // SAFETY: Both readers initialized every word, including any partial final word.

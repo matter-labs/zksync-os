@@ -271,9 +271,34 @@ impl<R: Resources, A: Allocator + Clone> BytecodeKeccakPreimagesStorage<R, A> {
                 PreimageLengthQuery::get(oracle, hash).expect("must get preimage length") as usize;
             // The code is read right into the buffer that has the place for its artifacts
             // after it
+            #[cfg(all(target_arch = "riscv64", feature = "keccak-call"))]
+            let mut digest = None;
             let mut buffered = BytecodeWithArtifacts::allocate_in(
                 expected_length_in_bytes,
                 |code_dst| {
+                    #[cfg(all(target_arch = "riscv64", feature = "keccak-call"))]
+                    if PROOF_ENV {
+                        use super::super::persist_changes::read_and_hash;
+                        use crypto::sha3::{Assembly, KeccakF1600};
+
+                        const { assert!(crypto::sha3::COMPLEMENTED_LANES == 0) };
+                        oracle
+                            .send_continuous(BytecodePreimageQuery::QUERY_ID, hash)
+                            .expect("must request bytecode");
+                        let words = oracle.read_response_len().expect("must get word count");
+                        assert_eq!(words, expected_length_in_bytes.div_ceil(8));
+                        // Instruction fetches may read into the zero padding past the code.
+                        let bytes = read_and_hash::<true>(
+                            &mut code_dst[..words],
+                            expected_length_in_bytes,
+                            || oracle.read_scalar().map_err(|_| ()),
+                            Assembly::permute,
+                        )
+                        .expect("must get bytecode");
+                        oracle.finish_query().expect("must finish bytecode query");
+                        digest = Some(Bytes32::from_array(bytes));
+                        return words;
+                    }
                     BytecodePreimageQuery::get_into(oracle, hash, code_dst)
                         .expect("must get preimage")
                 },
@@ -284,6 +309,9 @@ impl<R: Resources, A: Allocator + Clone> BytecodeKeccakPreimagesStorage<R, A> {
             resources.charge(&R::from_native(native_cost))?;
 
             if PROOF_ENV {
+                #[cfg(all(target_arch = "riscv64", feature = "keccak-call"))]
+                let recomputed_hash = digest.expect("proof reads hash the bytecode");
+                #[cfg(not(all(target_arch = "riscv64", feature = "keccak-call")))]
                 let recomputed_hash = self.keccak256(buffered.code());
 
                 if recomputed_hash != *hash {
