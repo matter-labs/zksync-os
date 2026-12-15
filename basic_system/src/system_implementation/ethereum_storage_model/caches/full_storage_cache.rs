@@ -57,7 +57,7 @@ pub type SlotIndex<A> = BTreeIndex<u32, SlotHandle<A>, A>;
 fn new_slot_index<A: Allocator + Clone>(alloc: A) -> SlotIndex<A> {
     #[cfg(not(feature = "slot_cache_btree_index"))]
     {
-        HashIndex::new_in(MAX_UNIQUE_SLOTS, alloc)
+        HashIndex::with_cache_in(MAX_UNIQUE_SLOTS, alloc)
     }
     #[cfg(feature = "slot_cache_btree_index")]
     {
@@ -211,7 +211,7 @@ impl<
 
         Ok(ObservedValue::Observed {
             value,
-            is_new: data_from_oracle.is_new_storage_slot,
+            origin: data_from_oracle.is_new_storage_slot.into(),
         })
     }
 
@@ -372,7 +372,7 @@ impl<
 
         let record = item.current();
         let is_warm_read = record.warmth.is_warm(current_tx_id);
-        let ObservedValue::Observed { is_new, .. } = record.value else {
+        let ObservedValue::Observed { origin, .. } = record.value else {
             return Err(internal_error!("materialized storage element must be observed").into());
         };
         let new_read_extra_charged = record.new_read_extra_charged;
@@ -385,7 +385,7 @@ impl<
             // per slot per block; later cold accesses pay EXISTING. "Already
             // paid" is tracked in metadata so that it rolls back together
             // with the paying transaction if it's dropped from the block.
-            let charge_as_new = is_new && !new_read_extra_charged;
+            let charge_as_new = origin.is_new() && !new_read_extra_charged;
             resources_policy.charge_cold_storage_read_extra(
                 ee_type,
                 resources,
@@ -478,7 +478,7 @@ impl<
             oracle,
         )?;
 
-        let (val_at_tx_start, val_current, is_new) =
+        let (val_at_tx_start, val_current, origin) =
             match (&addr_data.committed().value, &addr_data.current().value) {
                 (
                     ObservedValue::Observed {
@@ -487,9 +487,9 @@ impl<
                     },
                     ObservedValue::Observed {
                         value: val_current,
-                        is_new,
+                        origin,
                     },
-                ) => (val_at_tx_start, val_current, *is_new),
+                ) => (val_at_tx_start, val_current, *origin),
                 (ObservedValue::Unobserved, _) | (_, ObservedValue::Unobserved) => {
                     return Err(
                         internal_error!("materialized storage element must be observed").into(),
@@ -498,7 +498,7 @@ impl<
             };
         // Use NEW write-extra only for the first cold write to a truly new slot.
         // Once the insertion cost has been paid, subsequent txs pay EXISTING.
-        let is_new_slot = is_new && addr_data.current().write_extra_charged_in_tx.is_none();
+        let is_new_slot = origin.is_new() && addr_data.current().write_extra_charged_in_tx.is_none();
 
         // Two separate warmness flags:
         // - is_warm_access: EIP-2929 access warmness (any prior SLOAD or SSTORE) — for ergs
@@ -537,7 +537,7 @@ impl<
         addr_data.update(|record| {
             record.value = ObservedValue::Observed {
                 value: *new_value,
-                is_new,
+                origin,
             };
             if !is_cold_write_charged && new_value != &old_value {
                 record.write_extra_charged_in_tx = Some(current_tx_id);

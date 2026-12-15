@@ -54,7 +54,12 @@ pub fn split_slot_cache_key(key: u32) -> (u32, u32) {
 /// A key that can be interned. The hash and the equality are word-wise, so
 /// no generic slice compare (a `memcmp` call on the proving target) runs on
 /// the lookup path.
-pub trait InternKey: Copy + Eq + Hash {}
+pub trait InternKey: Copy + Eq + Hash {
+    fn hint(&self) -> usize {
+        use core::hash::BuildHasher;
+        BuildWordHasher.hash_one(self) as usize
+    }
+}
 
 /// An address, hashed limb by limb
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +75,11 @@ impl Hash for AddressKey {
     }
 }
 
-impl InternKey for AddressKey {}
+impl InternKey for AddressKey {
+    fn hint(&self) -> usize {
+        self.0.as_limbs()[0] as usize
+    }
+}
 
 /// A slot key, hashed word by word
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +95,14 @@ impl Hash for SlotKey {
     }
 }
 
-impl InternKey for SlotKey {}
+impl InternKey for SlotKey {
+    fn hint(&self) -> usize {
+        let words = self.0.as_usize_array_ref();
+        words[0] ^ words[words.len() - 1].swap_bytes()
+    }
+}
+
+const HINTS: usize = 4096;
 
 /// Assigns dense indices to distinct keys, in order of first appearance: the
 /// index of a new key is the number of keys seen before it.
@@ -97,10 +113,8 @@ pub struct Interner<K: InternKey, A: Allocator> {
     /// keys arrive; its capacity is the maximum number of keys, so it never
     /// reallocates.
     keys: Vec<K, A>,
-    /// The last key interned and its index: consecutive lookups repeat the key
-    /// often (the storage ops of one contract, an SLOAD followed by the SSTORE
-    /// of the same slot), and a compare is much cheaper than a hash probe.
-    last: Option<(K, u32)>,
+    // Dense indices are stable and never reused. Collisions fall back to the full map.
+    hints: Vec<u32, A>,
 }
 
 impl<K: InternKey, A: Allocator> Interner<K, A> {
@@ -110,10 +124,12 @@ impl<K: InternKey, A: Allocator> Interner<K, A> {
         A: Clone,
     {
         assert!(max_keys < u32::MAX as usize);
+        let mut hints = Vec::with_capacity_in(HINTS, alloc.clone());
+        hints.resize(HINTS, u32::MAX);
         Self {
+            hints,
             indices: HashMap::with_capacity_and_hasher_in(max_keys, BuildWordHasher, alloc.clone()),
             keys: Vec::with_capacity_in(max_keys, alloc),
-            last: None,
         }
     }
 
@@ -149,10 +165,10 @@ impl<K: InternKey, A: Allocator> Interner<K, A> {
     /// when the interner is full.
     #[inline(always)]
     pub fn intern(&mut self, key: &K) -> Result<u32, InternalError> {
-        if let Some((last_key, index)) = &self.last {
-            if last_key == key {
-                return Ok(*index);
-            }
+        let slot = key.hint() % HINTS;
+        let hint = self.hints[slot];
+        if self.keys.get(hint as usize) == Some(key) {
+            return Ok(hint);
         }
         let index = match self.indices.entry(*key) {
             Entry::Occupied(e) => *e.get(),
@@ -167,7 +183,7 @@ impl<K: InternKey, A: Allocator> Interner<K, A> {
                 index
             }
         };
-        self.last = Some((*key, index));
+        self.hints[slot] = index;
         Ok(index)
     }
 }

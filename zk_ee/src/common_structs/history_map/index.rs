@@ -197,14 +197,36 @@ impl<'a, T, H: Copy, F: Fn(&T) -> H> ExactSizeIterator for SparseIter<'a, T, F> 
 pub struct HashIndex<H, A: Allocator> {
     map: HashMap<u32, H, BuildWordHasher, A>,
     max_entries: usize,
+    recent: Option<Vec<Option<(u32, H)>, A>>,
 }
 
 impl<H: Copy, A: Allocator> HashIndex<H, A> {
+    const CACHE_SIZE: usize = 4096;
+
+    #[inline(always)]
+    fn bucket(key: u32) -> usize {
+        (key.wrapping_mul(0x9e37_79b1) >> (u32::BITS - Self::CACHE_SIZE.ilog2())) as usize
+    }
+
     /// A table with room for `max_entries` keys, allocated up front
     pub fn new_in(max_entries: usize, alloc: A) -> Self {
         Self {
+            recent: None,
             map: HashMap::with_capacity_and_hasher_in(max_entries, BuildWordHasher, alloc),
             max_entries,
+        }
+    }
+
+    /// Cache handles for repeated lookups. The map still owns the iteration order.
+    pub fn with_cache_in(max_entries: usize, alloc: A) -> Self
+    where
+        A: Clone,
+    {
+        let mut recent = Vec::with_capacity_in(Self::CACHE_SIZE, alloc.clone());
+        recent.resize(Self::CACHE_SIZE, None);
+        Self {
+            recent: Some(recent),
+            ..Self::new_in(max_entries, alloc)
         }
     }
 }
@@ -217,6 +239,13 @@ impl<H: Copy, A: Allocator> ElementIndex<u32, H> for HashIndex<H, A> {
 
     #[inline(always)]
     fn get(&self, key: &u32) -> Option<H> {
+        if let Some(recent) = &self.recent {
+            if let Some((stored, handle)) = recent[Self::bucket(*key)] {
+                if stored == *key {
+                    return Some(handle);
+                }
+            }
+        }
         self.map.get(key).copied()
     }
 
@@ -227,11 +256,17 @@ impl<H: Copy, A: Allocator> ElementIndex<u32, H> for HashIndex<H, A> {
             return Err(internal_error!("hash index: too many elements"));
         }
         let previous = self.map.insert(key, handle);
+        if let Some(recent) = &mut self.recent {
+            recent[Self::bucket(key)] = Some((key, handle));
+        }
         debug_assert!(previous.is_none(), "key is already indexed");
         Ok(())
     }
 
     fn clear(&mut self) {
+        if let Some(recent) = &mut self.recent {
+            recent.fill(None);
+        }
         self.map.clear();
     }
 

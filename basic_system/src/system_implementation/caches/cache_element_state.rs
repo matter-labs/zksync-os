@@ -38,6 +38,31 @@ impl Warmth {
     }
 }
 
+/// Block-start slot status. A word-sized flag lets RV64 move an observed
+/// slot in five aligned words, with a spare discriminant for Unobserved.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotOrigin {
+    Existing,
+    New,
+}
+
+impl From<bool> for SlotOrigin {
+    fn from(is_new: bool) -> Self {
+        if is_new {
+            Self::New
+        } else {
+            Self::Existing
+        }
+    }
+}
+
+impl SlotOrigin {
+    pub fn is_new(self) -> bool {
+        matches!(self, Self::New)
+    }
+}
+
 /// What is known about the value of a cache element.
 ///
 /// An element gets into the cache either by a read, which observes its
@@ -51,14 +76,14 @@ impl Warmth {
 /// `Observed` is with a value read from the oracle: the variant carries it, so
 /// an unobserved element can not be marked observed without one. The "new element" fact travels
 /// with the value: it is only meaningful once the value is known, and keeping
-/// it here lets the `bool` niche hold the discriminant.
+/// it here lets the `SlotOrigin` niche hold the discriminant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObservedValue<V> {
     /// Declared but never read: nothing is known about the element.
     Unobserved,
-    /// Read from the oracle. `is_new` is the block-start fact whether the
-    /// element was absent from the tree (its initial value is then trivial).
-    Observed { value: V, is_new: bool },
+    /// Read from the oracle. `origin` records whether the
+    /// element was absent from the initial tree.
+    Observed { value: V, origin: SlotOrigin },
 }
 
 impl<V> ObservedValue<V> {
@@ -92,7 +117,7 @@ mod tests {
     }
 
     #[test]
-    fn observed_value_uses_the_bool_niche() {
+    fn observed_value_uses_the_origin_niche() {
         assert_eq!(
             core::mem::size_of::<ObservedValue<[u64; 4]>>(),
             core::mem::size_of::<([u64; 4], bool)>()
@@ -101,7 +126,7 @@ mod tests {
         assert_eq!(
             ObservedValue::Observed {
                 value: 7u8,
-                is_new: true
+                origin: SlotOrigin::New
             }
             .observed(),
             Some(&7)
