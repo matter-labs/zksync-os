@@ -107,7 +107,6 @@ impl<T: Sized, const N: usize, A: Allocator + Clone> Stack<T, A> for ListVec<T, 
         ListVecIter::new_from_parts(outer, inner, self.len())
     }
 
-    // TODO: implement customized iter_skip_n for better performance
     // TODO: optimized truncate?
 }
 
@@ -119,6 +118,38 @@ mod tests {
     use alloc::vec::Vec;
 
     type TestStack = ListVec<i32, 3, Global>; // Node capacity of 3 for easy testing
+
+    #[test]
+    fn skip_across_pages_after_rollback() {
+        for keep in 0..=10 {
+            let mut stack = TestStack::new_in(Global);
+            for i in 0..10 {
+                stack.push(i);
+            }
+            stack.truncate(keep);
+            for append in [false, true] {
+                if append {
+                    stack.push(42);
+                }
+                let expected: Vec<_> = stack.iter().copied().collect();
+                for n in (0..=12).chain([usize::MAX]) {
+                    let mut skipped = stack.iter_skip_n(n);
+                    let suffix = &expected[n.min(expected.len())..];
+                    assert_eq!(skipped.len(), suffix.len());
+                    assert!(skipped.by_ref().eq(suffix));
+                    assert_eq!(skipped.len(), 0);
+
+                    let mut iter = stack.iter();
+                    let mut reference = expected.iter();
+                    assert_eq!(iter.next(), reference.next());
+                    assert_eq!(iter.nth(n), reference.nth(n));
+                    assert_eq!(iter.len(), reference.len());
+                    assert!(iter.clone().eq(reference.clone()));
+                    assert!(iter.eq(reference));
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_within_single_node() {

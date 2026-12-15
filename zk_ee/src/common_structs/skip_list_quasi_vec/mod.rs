@@ -135,6 +135,24 @@ impl<'a, T: Sized, const N: usize> Iterator for ListVecIter<'a, T, N> {
         }
     }
 
+    fn nth(&mut self, mut n: usize) -> Option<Self::Item> {
+        while let Some(inner) = &mut self.inner {
+            let len = inner.len();
+            if n < len {
+                let item = inner.nth(n);
+                self.remaining -= n + 1;
+                if inner.len() == 0 {
+                    self.inner = self.outer.next().map(|page| page.iter());
+                }
+                return item;
+            }
+            n -= len;
+            self.remaining -= len;
+            self.inner = self.outer.next().map(|page| page.iter());
+        }
+        None
+    }
+
     /// Returns the exact size hint for this iterator.
     ///
     /// Since we track the remaining count precisely, we can provide
