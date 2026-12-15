@@ -481,20 +481,13 @@ impl<'external, S: EthereumLikeTypes> ExecutionContext<'_, 'external, S> {
 
             // Execute until we get `End` preemption point
             loop {
-                match preemption {
-                    ExecutionEnvironmentPreemptionPoint::CallRequest {
-                        ref mut request,
-                        ref mut heap,
-                    } => {
-                        let heap = core::mem::take(heap);
-                        let request = core::mem::take(request);
-                        drop(preemption);
-
+                let CompletedExecution {
+                    resources_returned,
+                    result,
+                } = match { preemption } {
+                    ExecutionEnvironmentPreemptionPoint::CallRequest { request, heap } => {
                         self.callstack_height += 1;
-                        let CompletedExecution {
-                            resources_returned,
-                            result,
-                        } = self.handle_requested_external_call::<false>(
+                        let completed = self.handle_requested_external_call::<false>(
                             new_ee_type,
                             request,
                             heap,
@@ -505,19 +498,11 @@ impl<'external, S: EthereumLikeTypes> ExecutionContext<'_, 'external, S> {
                         system_log!(
                             self.system,
                             "Return from call or deployment, success = {:?}\n",
-                            !result.failed()
+                            !completed.result.failed()
                         );
                         self.callstack_height -= 1;
 
-                        preemption = new_vm
-                            .continue_after_preemption(
-                                self.system,
-                                self.hooks,
-                                resources_returned,
-                                result,
-                                tracer,
-                            )
-                            .map_err(wrap_error!())?;
+                        completed
                     }
                     ExecutionEnvironmentPreemptionPoint::End(CompletedExecution {
                         resources_returned,
@@ -546,7 +531,17 @@ impl<'external, S: EthereumLikeTypes> ExecutionContext<'_, 'external, S> {
                             },
                         );
                     }
-                }
+                };
+
+                preemption = new_vm
+                    .continue_after_preemption(
+                        self.system,
+                        self.hooks,
+                        resources_returned,
+                        result,
+                        tracer,
+                    )
+                    .map_err(wrap_error!())?;
             }
         };
         if slot < self.free_frames.len() {
