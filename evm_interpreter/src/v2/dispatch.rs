@@ -41,6 +41,11 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
             };
             #[cfg(proving_target)]
             let opcode = hot.fetch_and_advance();
+            #[cfg(all(proving_target, target_arch = "riscv64"))]
+            // SAFETY: the empty block preserves the stack pointer and only constrains allocation.
+            unsafe {
+                core::arch::asm!("", inout("s8") hot.stack.sp, options(nomem, nostack, preserves_flags));
+            }
             cycle_marker::opcode_start!();
 
             // On the proving target an instruction that stops the run breaks out of the loop
@@ -75,12 +80,12 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                 opcodes::ADD => arm!(hot.add()),
                 opcodes::MUL => arm!(hot.mul()),
                 opcodes::SUB => arm!(hot.sub()),
-                opcodes::LT => arm!(hot.lt()),
-                opcodes::GT => arm!(hot.gt()),
-                opcodes::SLT => arm!(hot.slt()),
-                opcodes::SGT => arm!(hot.sgt()),
-                opcodes::EQ => arm!(hot.eq()),
-                opcodes::ISZERO => arm!(hot.iszero()),
+                opcodes::LT => arm!(hot.lt(cold)),
+                opcodes::GT => arm!(hot.gt(cold)),
+                opcodes::SLT => arm!(hot.slt(cold)),
+                opcodes::SGT => arm!(hot.sgt(cold)),
+                opcodes::EQ => arm!(hot.eq(cold)),
+                opcodes::ISZERO => arm!(hot.iszero(cold)),
                 opcodes::AND => arm!(hot.bitand()),
                 opcodes::OR => arm!(hot.bitor()),
                 opcodes::XOR => arm!(hot.bitxor()),
@@ -108,7 +113,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                 opcodes::JUMPDEST => arm!(hot.jumpdest()),
                 opcodes::PUSH0 => arm!(hot.push0()),
                 opcodes::PUSH1 => arm!(hot.push_small::<1>()),
-                opcodes::PUSH2 => arm!(hot.push_small::<2>()),
+                opcodes::PUSH2 => arm!(hot.push2(cold)),
                 opcodes::PUSH3 => arm!(hot.push_small::<3>()),
                 opcodes::PUSH4 => arm!(hot.push_small::<4>()),
                 opcodes::PUSH5 => arm!(hot.push_small::<5>()),
@@ -172,13 +177,14 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                 opcodes::SWAP15 => arm!(hot.swap_op::<15>()),
                 opcodes::SWAP16 => arm!(hot.swap_op::<16>()),
 
+                opcodes::ADDMOD => arm!(hot.addmod(env)),
+                opcodes::MULMOD => arm!(hot.mulmod(env)),
+
                 // outlined, on a copy of the hot state
                 opcodes::DIV => arm!(hot.outlined(|h| h.div(env))),
                 opcodes::SDIV => arm!(hot.outlined(|h| h.sdiv(env))),
                 opcodes::MOD => arm!(hot.outlined(|h| h.rem(env))),
                 opcodes::SMOD => arm!(hot.outlined(|h| h.smod(env))),
-                opcodes::ADDMOD => arm!(hot.outlined(|h| h.addmod(env))),
-                opcodes::MULMOD => arm!(hot.outlined(|h| h.mulmod(env))),
                 opcodes::EXP => arm!(hot.outlined(|h| h.exp())),
                 opcodes::SIGNEXTEND => arm!(hot.outlined(|h| h.signextend())),
                 opcodes::CLZ => arm!(hot.outlined(|h| h.clz())),

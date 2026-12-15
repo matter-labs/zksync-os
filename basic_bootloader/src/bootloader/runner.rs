@@ -53,6 +53,7 @@ where
         system,
         hooks,
         callstack_height: 0,
+        free_frames: [const { None }; 8],
         return_memory: memories.return_data,
     };
 
@@ -83,6 +84,7 @@ struct ExecutionContext<'a, 'm, S: EthereumLikeTypes> {
     system: &'a mut System<S>,
     hooks: &'a mut HooksStorage<S, S::Allocator>,
     callstack_height: usize,
+    free_frames: [Option<Box<SupportedEEVMState<'m, S>, S::Allocator>>; 8],
 
     return_memory: &'m mut [MaybeUninit<u8>],
 }
@@ -454,88 +456,103 @@ impl<'external, S: EthereumLikeTypes> ExecutionContext<'_, 'external, S> {
         }
 
         // Create new EE execution instance (frame)
-        let mut new_vm = create_ee(next_ee_type, self.system)?;
-        let new_ee_type = new_vm.ee_type();
+        let slot = self.callstack_height.wrapping_sub(1);
+        let mut new_vm =
+            if slot < self.free_frames.len() && next_ee_type == ExecutionEnvironmentType::EVM {
+                match self.free_frames[slot].take() {
+                    Some(frame) => frame,
+                    None => create_ee(next_ee_type, self.system)?,
+                }
+            } else {
+                create_ee(next_ee_type, self.system)?
+            };
+        let outcome = {
+            let new_ee_type = new_vm.ee_type();
 
-        let mut preemption = new_vm
-            .start_executing_frame(
-                self.system,
-                self.hooks,
-                external_call_launch_params,
-                heap,
-                tracer,
-            )
-            .map_err(wrap_error!())?;
+            let mut preemption = new_vm
+                .start_executing_frame(
+                    self.system,
+                    self.hooks,
+                    external_call_launch_params,
+                    heap,
+                    tracer,
+                )
+                .map_err(wrap_error!())?;
 
-        // Execute until we get `End` preemption point
-        loop {
-            match preemption {
-                ExecutionEnvironmentPreemptionPoint::CallRequest {
-                    ref mut request,
-                    ref mut heap,
-                } => {
-                    let heap = core::mem::take(heap);
-                    let request = core::mem::take(request);
-                    drop(preemption);
+            // Execute until we get `End` preemption point
+            loop {
+                match preemption {
+                    ExecutionEnvironmentPreemptionPoint::CallRequest {
+                        ref mut request,
+                        ref mut heap,
+                    } => {
+                        let heap = core::mem::take(heap);
+                        let request = core::mem::take(request);
+                        drop(preemption);
 
-                    self.callstack_height += 1;
-                    let CompletedExecution {
-                        resources_returned,
-                        result,
-                    } = self.handle_requested_external_call::<false>(
-                        new_ee_type,
-                        request,
-                        heap,
-                        tracer,
-                        validator,
-                    )?;
-
-                    system_log!(
-                        self.system,
-                        "Return from call or deployment, success = {:?}\n",
-                        !result.failed()
-                    );
-                    self.callstack_height -= 1;
-
-                    preemption = new_vm
-                        .continue_after_preemption(
-                            self.system,
-                            self.hooks,
+                        self.callstack_height += 1;
+                        let CompletedExecution {
                             resources_returned,
                             result,
+                        } = self.handle_requested_external_call::<false>(
+                            new_ee_type,
+                            request,
+                            heap,
                             tracer,
-                        )
-                        .map_err(wrap_error!())?;
-                }
-                ExecutionEnvironmentPreemptionPoint::End(CompletedExecution {
-                    resources_returned,
-                    result,
-                }) => {
-                    let reverted = result.failed();
-                    let return_values = result.return_values();
+                            validator,
+                        )?;
 
-                    self.system
-                        .finish_global_frame(reverted.then_some(&rollback_handle))
-                        .map_err(|_| internal_error!("must finish execution frame"))?;
+                        system_log!(
+                            self.system,
+                            "Return from call or deployment, success = {:?}\n",
+                            !result.failed()
+                        );
+                        self.callstack_height -= 1;
 
-                    let returndata_iter = return_values.returndata.iter().copied();
-
-                    system_log!(self.system, "Returndata = ");
-                    let _ = self.system.get_logger().log_data(returndata_iter);
-
-                    let return_values = self.copy_into_return_memory(return_values)?;
-
-                    return Ok((
+                        preemption = new_vm
+                            .continue_after_preemption(
+                                self.system,
+                                self.hooks,
+                                resources_returned,
+                                result,
+                                tracer,
+                            )
+                            .map_err(wrap_error!())?;
+                    }
+                    ExecutionEnvironmentPreemptionPoint::End(CompletedExecution {
                         resources_returned,
-                        if reverted {
-                            CallResult::Failed { return_values }
-                        } else {
-                            CallResult::Successful { return_values }
-                        },
-                    ));
+                        result,
+                    }) => {
+                        let reverted = result.failed();
+                        let return_values = result.return_values();
+
+                        self.system
+                            .finish_global_frame(reverted.then_some(&rollback_handle))
+                            .map_err(|_| internal_error!("must finish execution frame"))?;
+
+                        let returndata_iter = return_values.returndata.iter().copied();
+
+                        system_log!(self.system, "Returndata = ");
+                        let _ = self.system.get_logger().log_data(returndata_iter);
+
+                        let return_values = self.copy_into_return_memory(return_values)?;
+
+                        break (
+                            resources_returned,
+                            if reverted {
+                                CallResult::Failed { return_values }
+                            } else {
+                                CallResult::Successful { return_values }
+                            },
+                        );
+                    }
                 }
             }
+        };
+        if slot < self.free_frames.len() {
+            self.free_frames[slot] = Some(recycle_frame(new_vm));
         }
+        Ok(outcome)
     }
 
     /// Actual passing of control flow to a special address (system hook)
@@ -952,4 +969,16 @@ fn create_ee<'a, S: EthereumLikeTypes>(
         SupportedEEVMState::create_initial(ee_type, system).map_err(wrap_error!())?,
         system.get_allocator(),
     ))
+}
+
+#[inline(never)]
+fn recycle_frame<'old, 'next, S: EthereumLikeTypes>(
+    vm: Box<SupportedEEVMState<'old, S>, S::Allocator>,
+) -> Box<SupportedEEVMState<'next, S>, S::Allocator> {
+    let (SupportedEEVMState::EVM(old), allocation) = Box::take(vm);
+    let fresh = SupportedEEVMState::EVM(old.recycle());
+    // SAFETY: Box::take left uninitialized storage, so it holds no borrows.
+    // Changing only the frame lifetime preserves the layout and allocator.
+    let allocation = unsafe { core::mem::transmute(allocation) };
+    Box::write(allocation, fresh)
 }

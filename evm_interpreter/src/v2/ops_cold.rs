@@ -181,7 +181,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         Ok(())
     }
 
-    #[inline(never)]
+    #[inline(always)]
     pub(crate) fn addmod<T: Tracer<S>>(&mut self, env: &mut Env<'_, S, T>) -> InstructionResult
     where
         S::IO: IOSubsystemExt,
@@ -196,7 +196,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         Ok(())
     }
 
-    #[inline(never)]
+    #[inline(always)]
     pub(crate) fn mulmod<T: Tracer<S>>(&mut self, env: &mut Env<'_, S, T>) -> InstructionResult
     where
         S::IO: IOSubsystemExt,

@@ -39,6 +39,46 @@ use crate::{
 use super::FrameView;
 
 impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
+    /// Reuse only the stack allocation. No borrowed data or frame state survives.
+    #[inline(always)]
+    pub fn recycle<'next>(self) -> Interpreter<'next, S> {
+        let mut stack = self.hot.stack;
+        stack.clear();
+        Interpreter::with_stack(stack)
+    }
+
+    #[inline(always)]
+    fn with_stack(stack: EvmStack<S::Allocator>) -> Self {
+        let empty_address = <S::IOTypes as SystemIOTypesConfig>::Address::default();
+        let mut cold = ColdFrameParts {
+            returndata: &[],
+            is_static: false,
+            caller: empty_address,
+            address: empty_address,
+            calldata: &[],
+            heap: SliceVec::new(&mut []),
+            returndata_location: 0..0,
+            bytecode: &[],
+            bytecode_preprocessing: BytecodePreprocessingData::empty(),
+            jumpdest_words: core::ptr::null(),
+            call_value: U256::zero(),
+            is_constructor: false,
+            gas_paid_for_heap_growth: 0,
+            pending_os_request: None,
+            pending_call: None,
+        };
+        cold.set_code(&[], BytecodePreprocessingData::empty());
+        Self {
+            hot: HotFrameParts {
+                instruction_pointer: 0,
+                stack,
+                resources: S::Resources::empty(),
+            },
+            cold,
+            exit_code: None,
+        }
+    }
+
     /// Runs the loop and returns why it stopped
     pub fn run(
         &mut self,
@@ -239,34 +279,7 @@ impl<'ee, S: EthereumLikeTypes> ExecutionEnvironment<'ee, S, EvmErrors> for Inte
     type SubsystemError = EvmSubsystemError;
 
     fn new(system: &mut System<S>) -> Result<Self, Self::SubsystemError> {
-        let empty_address = <S::IOTypes as SystemIOTypesConfig>::Address::default();
-        let mut cold = ColdFrameParts {
-            returndata: &[],
-            is_static: false,
-            caller: empty_address,
-            address: empty_address,
-            calldata: &[],
-            heap: SliceVec::new(&mut []),
-            returndata_location: 0..0,
-            bytecode: &[],
-            bytecode_preprocessing: BytecodePreprocessingData::empty(),
-            jumpdest_words: core::ptr::null(),
-            call_value: U256::zero(),
-            is_constructor: false,
-            gas_paid_for_heap_growth: 0,
-            pending_os_request: None,
-            pending_call: None,
-        };
-        cold.set_code(&[], BytecodePreprocessingData::empty());
-        Ok(Self {
-            hot: HotFrameParts {
-                instruction_pointer: 0,
-                stack: EvmStack::new_in(system.get_allocator()),
-                resources: S::Resources::empty(),
-            },
-            cold,
-            exit_code: None,
-        })
+        Ok(Self::with_stack(EvmStack::new_in(system.get_allocator())))
     }
 
     fn start_executing_frame<'a, 'i: 'ee, 'h: 'ee>(

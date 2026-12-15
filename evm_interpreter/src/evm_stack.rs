@@ -45,6 +45,10 @@ impl<A: Allocator> EvmStack<A> {
         self.len = depth;
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+    }
+
     pub(crate) fn new_in(allocator: A) -> Self {
         Self {
             buffer: Box::new_in([const { MaybeUninit::uninit() }; STACK_SIZE], allocator),

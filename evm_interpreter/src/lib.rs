@@ -418,26 +418,62 @@ pub fn analyze_into(code: &[u8], bitmap: &mut [usize]) {
 
     assert!(core::mem::size_of_val(bitmap) >= artifacts_byte_len(code.len()));
 
-    // The loop runs over every opcode of every contract that gets executed, so it walks the code
-    // by a pointer: an iteration is a load, the checks for JUMPDEST and PUSH, and the increment.
+    // A signed load excludes opcodes >= 0x80 from both tests. Stop the
+    // unrolled walk at the last complete group, even for unpadded code.
+    const { assert!(opcode::PUSH32 == i8::MAX as u8) }
     let start = code.as_ptr();
-    let end = start.wrapping_add(code.len());
     let mut position = start;
+    let groups_end = start.wrapping_add(code.len().saturating_sub(7));
+    let end = start.wrapping_add(code.len());
+
+    macro_rules! scan {
+        ($offset:literal) => {{
+            let at = position.wrapping_add($offset);
+            // SAFETY: the loop guard covers all eight bytes, or just one in the tail.
+            #[cfg(not(all(proving_target, target_arch = "riscv64")))]
+            let op = unsafe { at.read() } as i8 as isize;
+            #[cfg(all(proving_target, target_arch = "riscv64"))]
+            let op: isize = unsafe {
+                let value;
+                core::arch::asm!(
+                    "lb {value}, {offset}({base})",
+                    value = out(reg) value,
+                    offset = const $offset,
+                    base = in(reg) position,
+                    options(pure, readonly, nostack)
+                );
+                value
+            };
+            if op >= opcode::JUMPDEST as isize {
+                if op >= opcode::PUSH1 as isize {
+                    position = position.wrapping_offset(op + ($offset + 2 - opcode::PUSH1 as isize));
+                } else {
+                    if op == opcode::JUMPDEST as isize {
+                        let pos = at.addr() - start.addr();
+                        let bits = usize::BITS as usize;
+                        // SAFETY: the bitmap covers the entire code, checked above.
+                        unsafe { *bitmap.get_unchecked_mut(pos / bits) |= 1usize << (pos % bits) };
+                    }
+                    position = at.wrapping_add(1);
+                }
+                continue;
+            }
+        }};
+    }
+    while position < groups_end {
+        scan!(0);
+        scan!(1);
+        scan!(2);
+        scan!(3);
+        scan!(4);
+        scan!(5);
+        scan!(6);
+        scan!(7);
+        position = position.wrapping_add(8);
+    }
     while position < end {
-        // SAFETY: `position` is in the bounds of the `code`
-        let op = unsafe { position.read() };
-        if op == opcode::JUMPDEST {
-            let pos = position.addr() - start.addr();
-            let (word_idx, bit_idx) = (pos / usize::BITS as usize, pos % usize::BITS as usize);
-            // SAFETY: the length of the bitmap is checked above
-            unsafe { *bitmap.get_unchecked_mut(word_idx) |= 1usize << bit_idx };
-            position = position.wrapping_add(1);
-        } else if (opcode::PUSH1..=opcode::PUSH32).contains(&op) {
-            // the immediate can go beyond the end of the code
-            position = position.wrapping_add(1 + (op - opcode::PUSH1 + 1) as usize);
-        } else {
-            position = position.wrapping_add(1);
-        }
+        scan!(0);
+        position = position.wrapping_add(1);
     }
 }
 
@@ -572,7 +608,7 @@ pub fn keccak256_gas_cost(len: usize) -> u64 {
 mod jumpdest_analysis_tests {
     use super::*;
 
-    /// A plain index-based scan, as a reference for the pointer-walking one.
+    /// A plain index-based scan, as a reference for the grouped one.
     fn analyze_reference(code: &[u8], bitmap: &mut [usize]) {
         let mut i = 0;
         while i < code.len() {
@@ -667,6 +703,19 @@ mod jumpdest_analysis_tests {
             code[i] = jd;
         }
         check(&code);
+    }
+
+    #[test]
+    fn scan_every_opcode_at_each_group_offset() {
+        for offset in 0..8 {
+            for op in 0..=u8::MAX {
+                let mut code = [opcodes::DUP1; 42];
+                code[offset] = op;
+                code[offset + 1..].fill(opcodes::JUMPDEST);
+                check(&code);
+                check(&code[..8]);
+            }
+        }
     }
 
     #[test]

@@ -10,15 +10,23 @@ use super::hot::{
 };
 use super::ops_cold::resize_heap_by_value;
 use super::{cast_to_usize, ColdFrameParts};
-use crate::gas_constants;
 use crate::i256::i256_cmp;
 use crate::instructions::bitwise::apply_sar;
 use crate::native_resource_constants::*;
+use crate::{gas_constants, opcodes};
 use crate::{ExitCode, InstructionResult};
 
 /// JUMP / JUMPI charge the destination JUMPDEST and skip its dispatch on the proving target
 /// only, so that host tracers keep seeing a JUMPDEST step (see `crate::instructions::control_flow`).
 const INLINE_JUMPDEST: bool = cfg!(target_arch = "riscv32");
+
+// Keep the host tracer and per-opcode profiling on the single-step path.
+const FUSE_JUMPS: bool = cfg!(all(
+    proving_target,
+    target_arch = "riscv64",
+    not(feature = "cycle_marker"),
+    not(opcode_profile)
+));
 
 /// Reads an immediate of `N <= 8` bytes that runs past the end of the code (zero padded)
 #[cold]
@@ -225,88 +233,108 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         Ok(())
     }
 
+    #[inline(always)]
+    fn write_bool(slot: &mut U256, value: bool) {
+        if value {
+            U256::write_one(slot);
+        } else {
+            U256::write_zero(slot);
+        }
+    }
+
+    #[inline(always)]
+    fn finish_comparison(
+        &mut self,
+        cold: &ColdFrameParts<'_, S>,
+        mut value: bool,
+    ) -> InstructionResult {
+        if FUSE_JUMPS && S::CODE_IS_PADDED {
+            // SAFETY: immediately after a real comparison, at least CODE_PADDING_BYTES
+            // are readable. STOP padding cannot create a matching suffix.
+            let next = unsafe { &*self.ip.cast::<[u8; 5]>() };
+            let rest = if next[0] == opcodes::ISZERO {
+                self.ip = self.ip.wrapping_add(1);
+                if let Err(code) = charge_step(
+                    &mut self.resources,
+                    gas_constants::VERYLOW,
+                    ISZERO_NATIVE_COST,
+                ) {
+                    Self::write_bool(self.stack.top_mut()?, value);
+                    return Err(code);
+                }
+                value = !value;
+                &next[1..]
+            } else {
+                &next[..4]
+            };
+            if rest[0] == opcodes::PUSH2 && rest[3] == opcodes::JUMPI {
+                self.ip = self.ip.wrapping_add(1);
+                let dest = u16::from_be_bytes([rest[1], rest[2]]);
+                return self.push_jump(cold, dest, opcodes::JUMPI, Some(value));
+            }
+        }
+        Self::write_bool(self.stack.top_mut()?, value);
+        Ok(())
+    }
+
     // --- comparison and bitwise ----------------------------------------------------------
 
     #[cfg_attr(not(opcode_profile), inline(always))]
     #[cfg_attr(opcode_profile, inline(never))]
-    pub fn lt(&mut self) -> InstructionResult {
+    pub fn lt(&mut self, cold: &ColdFrameParts<'_, S>) -> InstructionResult {
         charge_step(&mut self.resources, gas_constants::VERYLOW, LT_NATIVE_COST)?;
         let (op1, op2) = self.stack.pop_1_and_peek_mut()?;
-        if op1.lt(op2) {
-            U256::write_one(op2);
-        } else {
-            U256::write_zero(op2);
-        }
-        Ok(())
+        let value = op1.lt(op2);
+        self.finish_comparison(cold, value)
     }
 
     #[cfg_attr(not(opcode_profile), inline(always))]
     #[cfg_attr(opcode_profile, inline(never))]
-    pub fn gt(&mut self) -> InstructionResult {
+    pub fn gt(&mut self, cold: &ColdFrameParts<'_, S>) -> InstructionResult {
         charge_step(&mut self.resources, gas_constants::VERYLOW, GT_NATIVE_COST)?;
         let (op1, op2) = self.stack.pop_1_and_peek_mut()?;
-        if op1.gt(op2) {
-            U256::write_one(op2);
-        } else {
-            U256::write_zero(op2);
-        }
-        Ok(())
+        let value = op1.gt(op2);
+        self.finish_comparison(cold, value)
     }
 
     #[cfg_attr(not(opcode_profile), inline(always))]
     #[cfg_attr(opcode_profile, inline(never))]
-    pub fn slt(&mut self) -> InstructionResult {
+    pub fn slt(&mut self, cold: &ColdFrameParts<'_, S>) -> InstructionResult {
         charge_step(&mut self.resources, gas_constants::VERYLOW, SLT_NATIVE_COST)?;
         let (op1, op2) = self.stack.pop_1_and_peek_mut()?;
-        if i256_cmp(op1, op2) == core::cmp::Ordering::Less {
-            U256::write_one(op2);
-        } else {
-            U256::write_zero(op2);
-        }
-        Ok(())
+        let value = i256_cmp(op1, op2) == core::cmp::Ordering::Less;
+        self.finish_comparison(cold, value)
     }
 
     #[cfg_attr(not(opcode_profile), inline(always))]
     #[cfg_attr(opcode_profile, inline(never))]
-    pub fn sgt(&mut self) -> InstructionResult {
+    pub fn sgt(&mut self, cold: &ColdFrameParts<'_, S>) -> InstructionResult {
         charge_step(&mut self.resources, gas_constants::VERYLOW, SGT_NATIVE_COST)?;
         let (op1, op2) = self.stack.pop_1_and_peek_mut()?;
-        if i256_cmp(op1, op2) == core::cmp::Ordering::Greater {
-            U256::write_one(op2);
-        } else {
-            U256::write_zero(op2);
-        }
-        Ok(())
+        let value = i256_cmp(op1, op2) == core::cmp::Ordering::Greater;
+        self.finish_comparison(cold, value)
     }
 
     #[cfg_attr(not(opcode_profile), inline(always))]
     #[cfg_attr(opcode_profile, inline(never))]
-    pub fn eq(&mut self) -> InstructionResult {
+    pub fn eq(&mut self, cold: &ColdFrameParts<'_, S>) -> InstructionResult {
         charge_step(&mut self.resources, gas_constants::VERYLOW, EQ_NATIVE_COST)?;
         let (op1, op2) = self.stack.pop_1_and_peek_mut()?;
-        if op1.eq(op2) {
-            U256::write_one(op2);
-        } else {
-            U256::write_zero(op2);
-        }
-        Ok(())
+        let value = op1.eq(op2);
+        self.finish_comparison(cold, value)
     }
 
     #[cfg_attr(not(opcode_profile), inline(always))]
     #[cfg_attr(opcode_profile, inline(never))]
-    pub fn iszero(&mut self) -> InstructionResult {
+    pub fn iszero(&mut self, cold: &ColdFrameParts<'_, S>) -> InstructionResult {
         charge_step(
             &mut self.resources,
             gas_constants::VERYLOW,
             ISZERO_NATIVE_COST,
         )?;
         let top = self.stack.top_mut()?;
-        if top.is_zero() {
-            U256::write_one(top);
-        } else {
-            U256::write_zero(top);
-        }
-        Ok(())
+        let value = top.is_zero();
+        self.finish_comparison(cold, value)
     }
 
     #[cfg_attr(not(opcode_profile), inline(always))]
@@ -399,11 +427,88 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
 
     // --- control flow --------------------------------------------------------------------
 
+    #[inline(always)]
+    fn jump_to(&mut self, cold: &ColdFrameParts<'_, S>, dest: usize) -> InstructionResult {
+        if cold.is_valid_jumpdest(dest) {
+            self.land_on_jumpdest(cold, dest)
+        } else {
+            Err(EvmError::InvalidJump.into())
+        }
+    }
+
+    /// The opcode is already fetched. A partial immediate still goes through PUSH2's
+    /// usual zero padding, and a trailing immediate cannot be followed by a jump.
+    #[inline(always)]
+    pub fn push2(&mut self, cold: &ColdFrameParts<'_, S>) -> InstructionResult {
+        if FUSE_JUMPS && S::CODE_IS_PADDED {
+            // SAFETY: the two immediate bytes and successor are covered by
+            // CODE_PADDING_BYTES even at the last opcode. Padding is STOP.
+            let [hi, lo, jump] = unsafe { self.ip.cast::<[u8; 3]>().read() };
+            if matches!(jump, opcodes::JUMP | opcodes::JUMPI) {
+                return self.push_jump(cold, u16::from_be_bytes([hi, lo]), jump, None);
+            }
+        }
+        self.push_small::<2>()
+    }
+
+    /// Leave the condition in its stack slot until JUMPI succeeds. On an exceptional
+    /// exit the frame must contain the same initialized prefix as single stepping.
+    #[inline(always)]
+    fn push_jump(
+        &mut self,
+        cold: &ColdFrameParts<'_, S>,
+        dest: u16,
+        jump: u8,
+        condition: Option<bool>,
+    ) -> InstructionResult {
+        let conditional = jump == opcodes::JUMPI;
+        if self.stack.depth >= crate::STACK_SIZE || (conditional && self.stack.depth == 0) {
+            if let Some(value) = condition {
+                Self::write_bool(self.stack.top_mut()?, value);
+            }
+            return self.push_small::<2>();
+        }
+        if let Err(code) = charge_step(
+            &mut self.resources,
+            gas_constants::VERYLOW,
+            PUSH_NATIVE_COSTS[2],
+        ) {
+            if let Some(value) = condition {
+                Self::write_bool(self.stack.top_mut()?, value);
+            }
+            return Err(code);
+        }
+
+        self.ip = self.ip.wrapping_add(3);
+        let charge = if conditional {
+            charge_step(&mut self.resources, gas_constants::HIGH, JUMPI_NATIVE_COST)
+        } else {
+            charge_step(&mut self.resources, gas_constants::MID, JUMP_NATIVE_COST)
+        };
+        if let Err(code) = charge {
+            if let Some(value) = condition {
+                Self::write_bool(self.stack.top_mut()?, value);
+            }
+            self.stack.push_u64(dest.into())?;
+            return Err(code);
+        }
+        if conditional {
+            let operand = self.stack.pop_1()?;
+            if !condition.unwrap_or_else(|| !operand.is_zero()) {
+                return Ok(());
+            }
+        }
+        self.jump_to(cold, dest.into())
+    }
+
     /// The jump is taken to the valid `dest`
     #[inline(always)]
     fn land_on_jumpdest(&mut self, cold: &ColdFrameParts<'_, S>, dest: usize) -> InstructionResult {
         let start = cold.bytecode.as_ptr();
-        if INLINE_JUMPDEST {
+        if FUSE_JUMPS {
+            self.ip = start.wrapping_add(dest + 1);
+            self.jumpdest()?;
+        } else if INLINE_JUMPDEST {
             // Charged separately from the JUMP / JUMPI base, so an invalid destination or the
             // not-taken branch doesn't pay JUMPDEST gas/native.
             spend_gas_and_native(
@@ -428,11 +533,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         charge_step(&mut self.resources, gas_constants::MID, JUMP_NATIVE_COST)?;
         let dest = self.stack.pop_1()?;
         let dest = cast_to_usize(dest, EvmError::InvalidJump.into())?;
-        if cold.is_valid_jumpdest(dest) {
-            self.land_on_jumpdest(cold, dest)
-        } else {
-            Err(EvmError::InvalidJump.into())
-        }
+        self.jump_to(cold, dest)
     }
 
     #[cfg_attr(not(opcode_profile), inline(always))]
@@ -444,11 +545,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
             return Ok(());
         }
         let dest = cast_to_usize(dest, EvmError::InvalidJump.into())?;
-        if cold.is_valid_jumpdest(dest) {
-            self.land_on_jumpdest(cold, dest)
-        } else {
-            Err(EvmError::InvalidJump.into())
-        }
+        self.jump_to(cold, dest)
     }
 
     /// Dispatched on the host for every jump target, and on the proving target only when
@@ -484,6 +581,26 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
     ) -> InstructionResult {
         // the heap length is a multiple of 32, so this is the same test as after rounding up
         if max_offset > cold.heap.len() {
+            let len = cold.heap.len();
+            if FUSE_JUMPS && len <= u32::MAX as usize - 63 && max_offset <= len + 32 {
+                let new_len = len + 32;
+                super::hot::pay_for_memory_growth(
+                    &mut self.resources,
+                    &mut cold.gas_paid_for_heap_growth,
+                    len,
+                    new_len,
+                )?;
+                if new_len >= cold.heap.capacity() {
+                    return Err(ExitCode::EvmError(EvmError::OutOfGas));
+                }
+                let base = cold.heap.memory_mut().as_mut_ptr().cast::<u8>();
+                // SAFETY: the aligned heap has a whole free slot after the initialized prefix.
+                unsafe {
+                    U256::write_zero_into_ptr(base.add(len).cast::<U256>());
+                    cold.heap.set_len(new_len);
+                }
+                return Ok(());
+            }
             // the resources go by value and come back: nothing of the hot state is
             // addressed, so the call spills nothing of it
             let resources = core::mem::replace(&mut self.resources, S::Resources::empty());

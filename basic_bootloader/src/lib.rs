@@ -1,5 +1,6 @@
 #![cfg_attr(all(not(feature = "testing"), not(test)), no_std)]
 #![feature(allocator_api)]
+#![feature(box_take)]
 #![allow(incomplete_features)]
 #![feature(btreemap_alloc)]
 #![feature(unsafe_cell_access)]
