@@ -635,6 +635,42 @@ impl NonDeterminismCSRSource for ZkEENonDeterminismSource {
     }
 }
 
+type PackedStream = Rc<RefCell<StreamSink>>;
+
+struct StreamSink {
+    pending: Vec<u64>,
+    publish: Box<dyn FnMut(&[u64])>,
+    words: usize,
+}
+
+impl StreamSink {
+    fn flush(&mut self) {
+        if !self.pending.is_empty() {
+            (self.publish)(&self.pending);
+            self.pending.clear();
+        }
+    }
+}
+
+fn record_packed(
+    packed: &Rc<RefCell<Vec<u64>>>,
+    stream: Option<&PackedStream>,
+    words: impl IntoIterator<Item = u64>,
+) {
+    if let Some(stream) = stream {
+        let mut stream = stream.borrow_mut();
+        for word in words {
+            stream.pending.push(word);
+            stream.words += 1;
+            if stream.pending.len() == 1024 {
+                stream.flush();
+            }
+        }
+        return;
+    }
+    packed.borrow_mut().extend(words);
+}
+
 /// Wraps the original source and remembers all the read accesses.
 pub struct ReadWitnessSource {
     original_source: ZkEENonDeterminismSource,
@@ -645,6 +681,7 @@ pub struct ReadWitnessSource {
     /// The advice words of such a guest, which carry 64 bits each
     packed_read_items: Rc<RefCell<Vec<u64>>>,
     query_word_offsets: Vec<(u32, usize)>,
+    packed_stream: Option<PackedStream>,
 }
 
 impl ReadWitnessSource {
@@ -657,6 +694,7 @@ impl ReadWitnessSource {
             guest_reads_native_responses: false,
             packed_read_items: Rc::new(RefCell::new(vec![])),
             query_word_offsets: Vec::new(),
+            packed_stream: None,
         }
     }
 
@@ -683,6 +721,30 @@ impl ReadWitnessSource {
     /// The advice words of a guest of [`Self::new_for_native_layout_guest`]
     pub fn get_packed_read_items(&self) -> Rc<RefCell<Vec<u64>>> {
         self.packed_read_items.clone()
+    }
+
+    /// Publish packed RV64 advice in batches of at most 1024 words.
+    pub fn stream_packed_words(&mut self, publish: Box<dyn FnMut(&[u64])>) {
+        assert!(self.guest_reads_native_responses && self.packed_stream.is_none());
+        assert!(self.packed_read_items.borrow().is_empty());
+        self.packed_stream = Some(Rc::new(RefCell::new(StreamSink {
+            pending: Vec::with_capacity(1024),
+            publish,
+            words: 0,
+        })));
+    }
+
+    /// Flush the last batch after the native STF succeeds.
+    pub fn finish_packed_stream(&mut self) -> Option<usize> {
+        self.packed_stream.take().map(|stream| {
+            let mut stream = stream.borrow_mut();
+            stream.flush();
+            stream.words
+        })
+    }
+
+    fn packed(&mut self, words: impl IntoIterator<Item = u64>) {
+        record_packed(&self.packed_read_items, self.packed_stream.as_ref(), words);
     }
 
     pub fn get_read_items(&self) -> Rc<RefCell<Vec<u32>>> {
@@ -728,12 +790,15 @@ impl IOOracle for ReadWitnessSource {
         // First add the length of the iterator.
         let len = inner.len();
         if self.guest_reads_native_responses {
-            self.query_word_offsets
-                .push((query_type, self.packed_read_items.borrow().len()));
-            self.packed_read_items.borrow_mut().push(len as u64);
+            if self.packed_stream.is_none() {
+                self.query_word_offsets
+                    .push((query_type, self.packed_read_items.borrow().len()));
+            }
+            self.packed([len as u64]);
             let packed_read_items = Rc::clone(&self.packed_read_items);
+            let stream = self.packed_stream.clone();
             return Ok(Box::new(inner.inspect(move |v| {
-                packed_read_items.borrow_mut().push(*v as u64);
+                record_packed(&packed_read_items, stream.as_ref(), [*v as u64]);
             })));
         }
         // Len is multiplied by 2 to account for 32/64-bit mismatch
@@ -762,7 +827,7 @@ impl MemoryOracle for ReadWitnessSource {
             ));
         }
         self.original_source.send_query(query_id, input_word)?;
-        if self.guest_reads_native_responses {
+        if self.guest_reads_native_responses && self.packed_stream.is_none() {
             self.query_word_offsets
                 .push((query_id, self.packed_read_items.borrow().len()));
         }
@@ -776,7 +841,7 @@ impl MemoryOracle for ReadWitnessSource {
     fn read_word(&mut self) -> Result<u32, InternalError> {
         let word = self.original_source.read_word()?;
         if self.guest_reads_native_responses {
-            self.packed_read_items.borrow_mut().push(word.into());
+            self.packed([word.into()]);
         } else if self.records_reads() {
             self.read_items.borrow_mut().push(word);
         }
@@ -786,7 +851,7 @@ impl MemoryOracle for ReadWitnessSource {
     fn read_response_len(&mut self) -> Result<usize, InternalError> {
         if self.guest_reads_native_responses {
             let len = self.original_source.read_response_len()?;
-            self.packed_read_items.borrow_mut().push(len as u64);
+            self.packed([len as u64]);
             Ok(len)
         } else {
             let count = self.read_word()? as usize;
@@ -806,9 +871,7 @@ impl MemoryOracle for ReadWitnessSource {
                     "native ModExp responder returned a partial limb"
                 ));
             }
-            self.packed_read_items
-                .borrow_mut()
-                .extend([(q / 2) as u64, (r / 2) as u64]);
+            self.packed([(q / 2) as u64, (r / 2) as u64]);
         } else if self.records_reads() {
             self.read_items.borrow_mut().extend([q as u32, r as u32]);
         }
@@ -823,7 +886,7 @@ impl MemoryOracle for ReadWitnessSource {
             return Ok(u64::from(low) | u64::from(high) << 32);
         }
         let value = self.original_source.read_u64()?;
-        self.packed_read_items.borrow_mut().push(value);
+        self.packed([value]);
         Ok(value)
     }
 
@@ -833,14 +896,13 @@ impl MemoryOracle for ReadWitnessSource {
         if self.guest_reads_native_responses {
             // SAFETY: the words were just written
             let words = unsafe { core::slice::from_raw_parts(dst, num_words) };
-            let mut packed = self.packed_read_items.borrow_mut();
             let (pairs, last) = words.as_chunks::<2>();
-            packed.extend(
+            self.packed(
                 pairs
                     .iter()
-                    .map(|[low, high]| u64::from(*low) | u64::from(*high) << 32),
+                    .map(|[low, high]| u64::from(*low) | u64::from(*high) << 32)
+                    .chain(last.iter().map(|word| u64::from(*word))),
             );
-            packed.extend(last.iter().map(|word| u64::from(*word)));
         } else if self.records_reads() {
             // SAFETY: the words were just written
             let words = unsafe { core::slice::from_raw_parts(dst, num_words) };
