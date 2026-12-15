@@ -12,21 +12,21 @@ use zk_ee::utils::Bytes32;
 
 #[derive(Debug, Clone)]
 // #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InMemoryEthereumInitialAccountStateResponder {
+pub struct InMemoryEthereumInitialAccountStateResponder<P = BTreeMap<Bytes32, Vec<u8>>> {
     pub state_root: [u8; 32],
     pub source: HashMap<B160, EthereumAccountProperties>,
-    pub preimages_oracle: BTreeMap<Bytes32, Vec<u8>>,
+    pub preimages_oracle: P,
     interner: BoxInterner<Global>,
     hasher: crypto::sha3::Keccak256,
 }
 
-impl InMemoryEthereumInitialAccountStateResponder {
+impl<P> InMemoryEthereumInitialAccountStateResponder<P> {
     const SUPPORTED_QUERY_IDS: &[u32] = &[ETHEREUM_ACCOUNT_INITIAL_STATE_QUERY_ID];
 
     pub fn new(
         state_root: [u8; 32],
         source: HashMap<B160, EthereumAccountProperties>,
-        preimages_oracle: BTreeMap<Bytes32, Vec<u8>>,
+        preimages_oracle: P,
     ) -> Self {
         use crypto::MiniDigest;
         Self {
@@ -39,7 +39,9 @@ impl InMemoryEthereumInitialAccountStateResponder {
     }
 }
 
-impl OracleQueryProcessor for InMemoryEthereumInitialAccountStateResponder {
+impl<P: basic_system::system_implementation::ethereum_storage_model::PreimagesOracle>
+    OracleQueryProcessor for InMemoryEthereumInitialAccountStateResponder<P>
+{
     fn supported_memory_query_ids(&self) -> Vec<u32> {
         Self::SUPPORTED_QUERY_IDS.to_vec()
     }

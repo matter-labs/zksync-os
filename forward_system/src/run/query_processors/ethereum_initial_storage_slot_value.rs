@@ -19,20 +19,17 @@ use zk_ee::storage_types::StorageAddress;
 
 #[derive(Debug, Clone)]
 // #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InMemoryEthereumInitialStorageSlotValueResponder {
+pub struct InMemoryEthereumInitialStorageSlotValueResponder<P = BTreeMap<Bytes32, Vec<u8>>> {
     pub source: HashMap<B160, EthereumAccountProperties>,
-    pub preimages_oracle: BTreeMap<Bytes32, Vec<u8>>,
+    pub preimages_oracle: P,
     interner: BoxInterner<Global>,
     hasher: crypto::sha3::Keccak256,
 }
 
-impl InMemoryEthereumInitialStorageSlotValueResponder {
+impl<P> InMemoryEthereumInitialStorageSlotValueResponder<P> {
     const SUPPORTED_QUERY_IDS: &[u32] = &[INITIAL_STORAGE_SLOT_VALUE_QUERY_ID];
 
-    pub fn new(
-        source: HashMap<B160, EthereumAccountProperties>,
-        preimages_oracle: BTreeMap<Bytes32, Vec<u8>>,
-    ) -> Self {
+    pub fn new(source: HashMap<B160, EthereumAccountProperties>, preimages_oracle: P) -> Self {
         use crypto::MiniDigest;
         Self {
             source,
@@ -43,7 +40,9 @@ impl InMemoryEthereumInitialStorageSlotValueResponder {
     }
 }
 
-impl OracleQueryProcessor for InMemoryEthereumInitialStorageSlotValueResponder {
+impl<P: basic_system::system_implementation::ethereum_storage_model::PreimagesOracle>
+    OracleQueryProcessor for InMemoryEthereumInitialStorageSlotValueResponder<P>
+{
     fn supported_memory_query_ids(&self) -> Vec<u32> {
         Self::SUPPORTED_QUERY_IDS.to_vec()
     }
