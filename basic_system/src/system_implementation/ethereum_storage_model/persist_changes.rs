@@ -71,6 +71,41 @@ pub(super) fn read_and_hash<const ZERO_PAD: bool>(
         return Err(());
     }
 
+    if !ZERO_PAD && len < 136 {
+        // A short trie node and its padding fit in a single Keccak rate.
+        // Store the original words, but hash only the declared payload bytes.
+        let whole = len / 8;
+        macro_rules! lane {
+            ($i:literal) => {{
+                if $i < whole {
+                    let word = read()?;
+                    buffer[$i].write(word as usize);
+                    word
+                } else {
+                    0
+                }
+            }};
+        }
+        let mut state = [
+            lane!(0), lane!(1), lane!(2), lane!(3), lane!(4), lane!(5),
+            lane!(6), lane!(7), lane!(8), lane!(9), lane!(10), lane!(11),
+            lane!(12), lane!(13), lane!(14), lane!(15), 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let suffix = 1u64 << (8 * (len % 8));
+        state[whole] = if len % 8 == 0 {
+            suffix
+        } else {
+            let word = read()?;
+            buffer[whole].write(word as usize);
+            (word & (suffix - 1)) | suffix
+        };
+        state[16] |= 1 << 63;
+        permute(&mut state);
+        let [a, b, c, d, ..] = state;
+        return Ok(*[a, b, c, d].map(u64::to_le_bytes).as_flattened().first_chunk().unwrap());
+    }
+
     let (whole, partial) = buffer.split_at_mut(len / 8);
     let mut state;
     let mut tail;

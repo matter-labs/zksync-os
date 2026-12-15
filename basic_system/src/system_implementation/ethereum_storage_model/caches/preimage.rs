@@ -201,8 +201,17 @@ impl ExecutableBytecode {
     }
 }
 
+#[cfg(any(test, all(target_arch = "riscv64", feature = "proving")))]
+const PREPARED_SLOTS: usize = 1024;
+
 pub struct BytecodeKeccakPreimagesStorage<R: Resources, A: Allocator + Clone = Global> {
+    // The map owns the buffers referenced by prepared entries. It only grows.
+    #[cfg(any(test, all(target_arch = "riscv64", feature = "proving")))]
+    prepared: alloc::vec::Vec<Option<(Bytes32, ExecutableBytecode)>, A>,
+    #[cfg(not(any(test, all(target_arch = "riscv64", feature = "proving"))))]
     pub storage: BTreeMap<Bytes32, BytecodeWithArtifacts<A>, A>,
+    #[cfg(any(test, all(target_arch = "riscv64", feature = "proving")))]
+    pub(in super::super) storage: BTreeMap<Bytes32, BytecodeWithArtifacts<A>, A>,
     pub(crate) allocator: A,
     /// Every preimage is hashed to be verified. The hasher (its state is big and aligned for
     /// the delegation) is kept here and reset after every use instead of being created, and then
@@ -216,6 +225,12 @@ impl<R: Resources, A: Allocator + Clone> BytecodeKeccakPreimagesStorage<R, A> {
         use crypto::MiniDigest;
 
         Self {
+            #[cfg(any(test, all(target_arch = "riscv64", feature = "proving")))]
+            prepared: {
+                let mut slots = alloc::vec::Vec::with_capacity_in(PREPARED_SLOTS, allocator.clone());
+                slots.resize(PREPARED_SLOTS, None);
+                slots
+            },
             storage: BTreeMap::new_in(allocator.clone()),
             allocator,
             hasher: crypto::sha3::Keccak256::new(),
@@ -258,6 +273,34 @@ impl<R: Resources, A: Allocator + Clone> BytecodeKeccakPreimagesStorage<R, A> {
         resources.charge(&R::from_native(R::Native::from_computational(
             PREIMAGE_CACHE_GET_NATIVE_COST,
         )))?;
+        #[cfg(any(test, all(target_arch = "riscv64", feature = "proving")))]
+        {
+            let slot = hash.as_usize_array_ref()[0] % PREPARED_SLOTS;
+            if let Some((key, code)) = &self.prepared[slot] {
+                if key == hash {
+                    return Ok(*code);
+                }
+            }
+            let code = self.load_code::<PROOF_ENV>(hash, resources, oracle, needs_artifacts)?;
+            // A later execution can extend the visible slice of an observed-only
+            // preimage. Only remember views after artifact construction.
+            if needs_artifacts {
+                self.prepared[slot] = Some((*hash, code));
+            }
+            Ok(code)
+        }
+        #[cfg(not(any(test, all(target_arch = "riscv64", feature = "proving"))))]
+        self.load_code::<PROOF_ENV>(hash, resources, oracle, needs_artifacts)
+    }
+
+    #[cfg_attr(any(test, all(target_arch = "riscv64", feature = "proving")), inline(never))]
+    fn load_code<const PROOF_ENV: bool>(
+        &mut self,
+        hash: &Bytes32,
+        resources: &mut R,
+        oracle: &mut impl IOOracle,
+        needs_artifacts: bool,
+    ) -> Result<ExecutableBytecode, SystemError> {
         if let Some(cached) = self.storage.get_mut(hash) {
             if needs_artifacts {
                 cached.ensure_artifacts();

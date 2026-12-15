@@ -64,6 +64,28 @@ impl TrieKey {
         if depth & 1 != 0 && compact[0] & 15 != self.nibble(depth) {
             return false;
         }
+        #[cfg(all(
+            target_endian = "little",
+            any(test, all(target_arch = "riscv64", feature = "proving"))
+        ))]
+        if depth <= 16 && compact.len() == 33 - depth.div_ceil(2) {
+            // The final 24 bytes are whole key words. Compare the preceding
+            // zero to eight bytes with the suffix of the first word.
+            let skipped = depth.div_ceil(2);
+            let pair = |i| (u64::from(self.0[i]) << 32) | u64::from(self.0[i + 1]);
+            if skipped < 8 {
+                let first = crypto::byte_order64::read_u64_be(compact[1..9].try_into().unwrap());
+                let shift = skipped * 8;
+                if first >> shift != (pair(0) << shift) >> shift {
+                    return false;
+                }
+            }
+            let tail = compact.last_chunk::<24>().unwrap();
+            let words = crypto::byte_order64::le_bytes_to_le_words::<3, 24>(tail);
+            return words[0].swap_bytes() == pair(2)
+                && words[1].swap_bytes() == pair(4)
+                && words[2].swap_bytes() == pair(6);
+        }
         let bytes = self.0.map(u32::to_be_bytes);
         compact[1..] == bytes.as_flattened()[depth.div_ceil(2)..]
     }
@@ -225,9 +247,10 @@ struct Line<'a> {
     /// For a borrowed leaf only the length is set until a split or merge.
     segment: Segment,
     compact_leaf: &'a [u8],
-    /// For an unexpanded dense branch, only the changed children live in the array.
+    /// For an unexpanded hash-only branch, only the changed children live in the array.
     changed: u16,
-    /// Leaf value or the original encoding of a dense branch. Empty for other branches.
+    offsets: [u16; 16],
+    /// Leaf value or the original encoding of a hash-only branch. Empty for other branches.
     value: &'a [u8],
     /// Extension
     child: ChildRef<'a>,
@@ -245,6 +268,7 @@ impl<'a> Line<'a> {
         modified: false,
         num_children: 0,
         changed: 0,
+        offsets: [0; 16],
         segment: Segment::EMPTY,
         compact_leaf: &[],
         value: &[],
@@ -278,12 +302,53 @@ impl<'a> Line<'a> {
         }
     }
 
+    /// With no inline children, each branch item is either one empty tag
+    /// or a tag and 32 hash bytes. Save offsets into the original list.
+    #[inline]
+    fn sparse_branch(&mut self, raw: &[u8], payload_len: usize) -> bool {
+        if !(81..=497).contains(&payload_len) || payload_len % 32 != 17 {
+            return false;
+        }
+        let mut at = raw.len() - payload_len;
+        // The general encoder normalizes a nonminimal list header on update.
+        if at != list_encoding_prefix_len(payload_len) {
+            return false;
+        }
+        for offset in &mut self.offsets {
+            *offset = at as u16;
+            let Some(&tag) = raw.get(at) else {
+                return false;
+            };
+            if tag & !0x20 != 0x80 {
+                return false;
+            }
+            at += 1 + (tag & 0x20) as usize;
+        }
+        if at + 1 != raw.len() || raw[at] != 0x80 {
+            return false;
+        }
+        self.num_children = (payload_len / 32) as u8;
+        true
+    }
+
+    #[inline(always)]
+    fn child_offset(&self, index: usize) -> usize {
+        if self.value.len() == 532 {
+            3 + 33 * index
+        } else {
+            self.offsets[index] as usize
+        }
+    }
+
     #[inline]
     fn branch_child(&self, index: usize) -> ChildRef<'a> {
         if self.value.is_empty() || self.changed & (1 << index) != 0 {
             self.children[index]
         } else {
-            let at = 3 + index * 33;
+            let at = self.child_offset(index);
+            if self.value[at] == 0x80 {
+                return ChildRef { key: &self.value[at..at], encoding: &[] };
+            }
             ChildRef {
                 key: &self.value[at..at + 33],
                 encoding: &[],
@@ -293,7 +358,7 @@ impl<'a> Line<'a> {
 
     fn set_branch_child(&mut self, index: usize, child: ChildRef<'a>) {
         if !self.value.is_empty() {
-            if child.key.len() == 33 && child.key[0] == 0xa0 {
+            if child.key.len() == 33 && child.key[0] == 0xa0 && !self.branch_child(index).is_empty() {
                 self.changed |= 1 << index;
             } else {
                 // A deletion or inline child changes the layout. Restore the other
@@ -311,21 +376,22 @@ impl<'a> Line<'a> {
         if self.value.is_empty() {
             return encode_branch(interner, &self.children);
         }
-        let mut buffer = interner.get_buffer(532)?;
-        let mut start = 0;
-        for i in 0..16 {
-            if self.changed & (1 << i) != 0 {
-                let at = 3 + i * 33;
-                buffer.write_slice(&self.value[start..at]);
-                buffer.write_slice(self.children[i].key);
-                start = at + 33;
-            }
+        let mut buffer = interner.get_buffer(self.value.len())?;
+        buffer.write_slice(self.value);
+        let encoded = buffer.flush_mut();
+        let mut changed = self.changed;
+        while changed != 0 {
+            let index = changed.trailing_zeros() as usize;
+            changed &= changed - 1;
+            let at = self.child_offset(index);
+            // Both the original and the replacement have the same 0xa0 tag.
+            encoded[at + 1..at + 33].copy_from_slice(&self.children[index].key[1..]);
         }
-        buffer.write_slice(&self.value[start..]);
-        Ok(buffer.flush())
+        Ok(encoded)
     }
 
     /// Parse a node encoding straight into the line
+    #[cfg_attr(target_arch = "riscv64", inline(always))]
     fn parse_into(&mut self, raw_encoding: &'a [u8]) -> Result<(), ()> {
         if raw_encoding.len() < 3 {
             return Err(());
@@ -360,6 +426,12 @@ impl<'a> Line<'a> {
         };
         if data.len() != payload_len {
             return Err(());
+        }
+        if self.sparse_branch(raw_encoding, payload_len) {
+            self.kind = Kind::Branch;
+            self.value = raw_encoding;
+            self.changed = 0;
+            return Ok(());
         }
         let piece_0 = parse_node_piece(&mut data)?;
         let piece_1 = parse_node_piece(&mut data)?;
@@ -621,7 +693,7 @@ fn folded_ref<'a, I: Interner<'a> + 'a>(
     hasher: &mut impl MiniDigest<HashOutput: core::ops::Deref<Target = [u8; 32]>>,
 ) -> Result<ChildRef<'a>, ()> {
     #[cfg(all(target_arch = "riscv64", feature = "keccak-call"))]
-    if _line.kind == Kind::Branch && !_line.value.is_empty() {
+    if _line.kind == Kind::Branch && _line.value.len() == 532 {
         use crypto::sha3::{Assembly, KeccakF1600};
         if let Some(hash) = _line.prefix.resume(_line.changed, encoding, Assembly::permute) {
             return hashed_ref(encoding, interner, &hash);
@@ -631,6 +703,7 @@ fn folded_ref<'a, I: Interner<'a> + 'a>(
 }
 
 /// Full encoding of the referenced node, verified against the hash if it comes from the oracle
+#[cfg_attr(target_arch = "riscv64", inline(always))]
 fn resolve_child<'a>(
     #[cfg(all(target_arch = "riscv64", feature = "keccak-call"))]
     prefix: Option<&mut DensePrefix>,
@@ -803,6 +876,7 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
         line.validate()
     }
 
+    #[cfg_attr(target_arch = "riscv64", inline(always))]
     fn unfold(
         &mut self,
         child: ChildRef<'a>,
@@ -950,7 +1024,7 @@ impl<'a, A: Allocator + Clone> StackMPT<'a, A> {
                     return Err(());
                 }
                 let depth = top.depth as usize;
-                top.children[nibble as usize] = ChildRef::PENDING;
+                top.set_branch_child(nibble as usize, ChildRef::PENDING);
                 top.num_children += 1;
                 top.modified = true;
                 self.push_leaf(depth + 1, nibble, value)?;
