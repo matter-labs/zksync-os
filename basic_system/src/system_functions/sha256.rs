@@ -51,16 +51,101 @@ fn sha256_as_system_function_inner<D: ?Sized + TryExtend<u8>, R: Resources>(
     let native_cost = SHA256_BASE_NATIVE_COST + nb_rounds(src.len()) * SHA256_ROUND_NATIVE_COST;
     resources.charge_legacy_gas_and_native(gas_cost, native_cost)?;
 
-    use crypto::sha256::*;
-    let mut hasher = Sha256::new();
-    hasher.update(src);
-    let hash = hasher.finalize();
+    #[cfg(all(target_arch = "riscv64", target_os = "none", feature = "proving"))]
+    let hash = digest_cache::digest(src);
+    #[cfg(not(all(target_arch = "riscv64", target_os = "none", feature = "proving")))]
+    let hash = {
+        use crypto::sha256::{Digest, Sha256};
+        Sha256::digest(src)
+    };
 
     dst.try_extend(hash).map_err(|_| out_of_return_memory!())?;
 
     Ok(())
 }
 
+#[cfg(any(
+    test,
+    all(target_arch = "riscv64", target_os = "none", feature = "proving")
+))]
+mod digest_cache {
+    use crypto::sha256::{Digest, Sha256};
+
+    #[derive(Clone, Copy)]
+    struct Entry<const N: usize> {
+        len: usize,
+        key: [u8; N],
+        hash: [u8; 32],
+    }
+
+    #[derive(Clone, Copy)]
+    struct Set<const N: usize> {
+        entries: [Entry<N>; 4],
+        next: usize,
+    }
+
+    impl<const N: usize> Set<N> {
+        const EMPTY: Self = Self {
+            entries: [Entry {
+                // An impossible length marks an unused entry. A nonzero sentinel
+                // keeps this out of the guest startup BSS clearing loop.
+                len: usize::MAX,
+                key: [0; N],
+                hash: [0; 32],
+            }; 4],
+            next: 0,
+        };
+
+        fn digest(&mut self, src: &[u8]) -> [u8; 32] {
+            for entry in &self.entries {
+                if entry.len == src.len() && &entry.key[..src.len()] == src {
+                    return entry.hash;
+                }
+            }
+            let hash = Sha256::digest(src).into();
+            let entry = &mut self.entries[self.next];
+            self.next = (self.next + 1) % 4;
+            entry.key[..src.len()].copy_from_slice(src);
+            entry.hash = hash;
+            entry.len = src.len();
+            hash
+        }
+    }
+
+    struct Cache {
+        pairs: [Set<64>; 64],
+        other: [Set<512>; 16],
+    }
+
+    impl Cache {
+        const EMPTY: Self = Self {
+            pairs: [Set::EMPTY; 64],
+            other: [Set::EMPTY; 16],
+        };
+
+        fn digest(&mut self, src: &[u8]) -> [u8; 32] {
+            // Keep small and unbounded inputs out of the cache.
+            if !(64..=512).contains(&src.len()) {
+                return Sha256::digest(src).into();
+            }
+            // Only the full comparison in Set::digest authorizes reuse.
+            let index = (src[0] ^ src[32] ^ src[src.len() - 1]) as usize;
+            if src.len() == 64 {
+                self.pairs[index % 64].digest(src)
+            } else {
+                self.other[index % 16].digest(src)
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "riscv64", target_os = "none", feature = "proving"))]
+    pub(super) fn digest(src: &[u8]) -> [u8; 32] {
+        static mut CACHE: Cache = Cache::EMPTY;
+        // SAFETY: the bare-metal proving guest is single-threaded. This path calls
+        // no user code, cannot reenter the precompile and returns an owned digest.
+        unsafe { (&mut *core::ptr::addr_of_mut!(CACHE)).digest(src) }
+    }
+}
 #[cfg(test)]
 mod test {
 
