@@ -11,6 +11,9 @@ use zk_ee::system::evm::EvmError;
 use zk_ee::system::evm::EvmStackInterface;
 use zk_ee::system::logger::Logger;
 
+#[cfg(any(test, all(target_arch = "riscv64", target_os = "none")))]
+mod threaded;
+
 pub struct EvmStack<A: Allocator> {
     buffer: Box<[MaybeUninit<U256>; STACK_SIZE], A>,
     // our length both indicates how many elements are there, and

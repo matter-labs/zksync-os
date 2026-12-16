@@ -133,7 +133,21 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
         let fuse =
             fast && TypeId::of::<S::Resources>() == TypeId::of::<BaseResources<DecreasingNative>>();
         let result = 'run: loop {
-            let opcode = if fuse {
+            let opcode = 'fetch: {
+                if !fuse {
+                    break 'fetch self.get_bytecode_unchecked(self.instruction_pointer);
+                }
+                // The threaded path omits the diagnostic instruction count.
+                #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+                if TypeId::of::<S::Logger>() == TypeId::of::<zk_ee::system::NullLogger>() {
+                    break 'fetch self.stack.threaded(
+                        &mut self.gas.resources,
+                        self.bytecode,
+                        &mut self.instruction_pointer,
+                        &self.bytecode_preprocessing,
+                        &mut self.heap,
+                    );
+                }
                 let mut sequence = Sequence {
                     stack: &mut self.stack,
                     resources: &mut self.gas.resources,
@@ -145,8 +159,6 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                 });
                 self.instruction_pointer = sequence.pc;
                 opcode
-            } else {
-                self.get_bytecode_unchecked(self.instruction_pointer)
             };
 
             match crate::opcodes::OpCode::try_from_u8(opcode) {
