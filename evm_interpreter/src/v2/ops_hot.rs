@@ -168,6 +168,44 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         self.stack.push_u64(value)
     }
 
+    /// Multiply a PUSH32 constant by a duplicated operand, optionally adding
+    /// the product into the original top. Leave exceptional prefixes to dispatch.
+    #[inline(always)]
+    pub fn push32(&mut self) -> InstructionResult {
+        use core::any::TypeId;
+        use zk_ee::reference_implementations::GasOnlyResources;
+        if FUSE_JUMPS && S::CODE_IS_PADDED
+            && TypeId::of::<S::Resources>() == TypeId::of::<GasOnlyResources>()
+        {
+            const { assert!(crate::CODE_PADDING_BYTES >= 35) }
+            // SAFETY: the immediate and three successors fit in the code and STOP padding.
+            let [immediate @ .., dup, mul, next] = unsafe { &*self.ip.cast::<[u8; 35]>() };
+            if *mul == opcodes::MUL && (opcodes::DUP2..=opcodes::DUP16).contains(dup) {
+                // DUPn counts the constant as its first word. Both pushes must fit.
+                let depth = usize::from(*dup - opcodes::DUP1);
+                let add = *next == opcodes::ADD;
+                let gas = (2 + u64::from(add)) * gas_constants::VERYLOW + gas_constants::LOW;
+                if self.stack.depth >= depth
+                    && self.stack.depth <= crate::STACK_SIZE - 2
+                    && self.gas_left() >= gas
+                {
+                    super::hot::spend_gas(&mut self.resources, gas)?;
+                    self.ip = self.ip.wrapping_add(34 + usize::from(add));
+                    let mut product = U256::from_be_bytes(immediate);
+                    // SAFETY: the checked depth selects an initialized word. Read it
+                    // before overwriting the top, which is also the source for DUP2.
+                    product.wrapping_mul_assign(unsafe { &*self.stack.sp.sub(depth) });
+                    if add {
+                        *self.stack.top_mut()? += &product;
+                        return Ok(());
+                    }
+                    return self.stack.push(&product);
+                }
+            }
+        }
+        self.push_wide::<32>()
+    }
+
     /// PUSH9..=PUSH32: the immediate is written straight into the slot, reversed
     #[cfg_attr(not(opcode_profile), inline(always))]
     #[cfg_attr(opcode_profile, inline(never))]
