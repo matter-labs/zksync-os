@@ -121,10 +121,17 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
     where
         S::IO: IOSubsystemExt,
     {
+        use core::any::TypeId;
+        use zk_ee::reference_implementations::{BaseResources, DecreasingNative};
+
         let mut cycles = 0;
         let fast = cfg!(all(target_arch = "riscv64", not(feature = "cycle_marker")))
             && T::SKIP_EVM_STEPS
             && !Self::PRINT_OPCODES;
+        // A sum of charges is equivalent to individual debits only for
+        // additive resources with no per-operation effects.
+        let fuse =
+            fast && TypeId::of::<S::Resources>() == TypeId::of::<BaseResources<DecreasingNative>>();
         let result = 'run: loop {
             let opcode = self.get_bytecode_unchecked(self.instruction_pointer);
 
@@ -164,6 +171,22 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                         },)+
                     }
                 };
+            }
+            macro_rules! fused {
+                ($method:ident, $slow:expr $(, $arg:expr)?) => {{
+                    let mut sequence = Sequence {
+                        stack: &mut self.stack,
+                        resources: &mut self.gas.resources,
+                        code: self.bytecode,
+                        pc: self.instruction_pointer,
+                    };
+                    if fuse && sequence.$method(&mut cycles $(, $arg)?) {
+                        self.instruction_pointer = sequence.pc;
+                        Ok(())
+                    } else {
+                        $slow
+                    }
+                }};
             }
             let result = match self.gas.spend_gas_and_native(0, STEP_NATIVE_COST) {
                 Err(reason) => Err(reason),
@@ -210,7 +233,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                     opcodes::CALLDATALOAD => self.calldataload(system),
                     opcodes::CALLDATASIZE => self.calldatasize(),
                     opcodes::CALLDATACOPY => self.calldatacopy(system),
-                    opcodes::POP => self.pop(),
+                    opcodes::POP => fused!(try_pop_pair, self.pop()),
                     opcodes::MLOAD => self.mload(system),
                     opcodes::MSTORE => self.mstore(system),
                     opcodes::MSTORE8 => self.mstore8(system),
@@ -220,8 +243,8 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                     opcodes::MSIZE => self.msize(),
                     opcodes::JUMPDEST => self.jumpdest(),
                     opcodes::PUSH0 => self.push0(),
-                    opcodes::PUSH1 => self.push1(),
-                    opcodes::PUSH2 => self.push2(),
+                    opcodes::PUSH1 => fused!(try_push_mask, self.push1()),
+                    opcodes::PUSH2 => fused!(try_push_jump, self.push2(), |dest| self.bytecode_preprocessing.is_valid_jumpdest(dest)),
                     opcodes::PUSH3 => self.push_small::<3>(),
                     opcodes::PUSH4 => self.push_small::<4>(),
                     opcodes::PUSH5 => self.push_small::<5>(),
@@ -549,5 +572,280 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
             B160::try_from_be_slice(&new_address.as_slice()[12..]).expect("must create address");
 
         Ok(new_address)
+    }
+}
+
+#[inline(always)]
+fn try_charge_sequence<R: zk_ee::system::Resources>(
+    resources: &mut R,
+    gas: u64,
+    native: u64,
+) -> bool {
+    use zk_ee::system::Computational;
+    let fee = R::from_ergs_and_native(
+        Ergs(gas * ERGS_PER_GAS),
+        Computational::from_computational(native),
+    );
+    if !resources.has_enough(&fee) {
+        return false;
+    }
+    resources.charge_unchecked(&fee);
+    true
+}
+
+struct Sequence<'a, A: Allocator, R: zk_ee::system::Resources> {
+    stack: &'a mut EvmStack<A>,
+    resources: &'a mut R,
+    code: &'a [u8],
+    pc: usize,
+}
+
+impl<A: Allocator, R: zk_ee::system::Resources> Sequence<'_, A, R> {
+    #[inline(always)]
+    fn try_pop_pair(&mut self, cycles: &mut i32) -> bool {
+        use native_resource_constants::POP_NATIVE_COST;
+        use zk_ee::system::evm::EvmStackInterface;
+        if self.code.get(self.pc) != Some(&opcodes::POP)
+            || self.stack.len() < 2
+            || !try_charge_sequence(
+                self.resources,
+                2 * gas_constants::BASE,
+                STEP_NATIVE_COST + 2 * POP_NATIVE_COST,
+            )
+        {
+            return false;
+        }
+        self.stack.pop_2().expect("two operands available");
+        self.pc += 1;
+        *cycles += 1;
+        true
+    }
+
+    #[inline(always)]
+    fn try_push_jump(&mut self, cycles: &mut i32, valid: impl FnOnce(usize) -> bool) -> bool {
+        use native_resource_constants::*;
+        use zk_ee::system::evm::EvmStackInterface;
+        let start = self.pc;
+        let Some((dest, conditional)) = push_jump(self.code, start) else {
+            return false;
+        };
+        if self.stack.len() >= STACK_SIZE {
+            return false;
+        }
+        let (taken, gas, native) = if conditional {
+            let Ok(condition) = self.stack.peek_n(0) else {
+                return false;
+            };
+            (!condition.is_zero(), gas_constants::HIGH, JUMPI_NATIVE_COST)
+        } else {
+            (true, gas_constants::MID, JUMP_NATIVE_COST)
+        };
+        // A false JUMPI never checks the destination. For a taken jump,
+        // consume the landing only if both bitmap and byte agree.
+        if taken && (!valid(dest) || self.code.get(dest) != Some(&opcodes::JUMPDEST)) {
+            return false;
+        }
+        let gas = gas_constants::VERYLOW + gas + if taken { gas_constants::JUMPDEST } else { 0 };
+        let native = PUSH_NATIVE_COSTS[2]
+            + STEP_NATIVE_COST
+            + native
+            + if taken {
+                STEP_NATIVE_COST + JUMPDEST_NATIVE_COST
+            } else {
+                0
+            };
+        if !try_charge_sequence(self.resources, gas, native) {
+            return false;
+        }
+        if conditional {
+            self.stack.pop_and_ignore().expect("condition present");
+        }
+        self.pc = if taken { dest + 1 } else { start + 3 };
+        *cycles += if taken { 2 } else { 1 };
+        true
+    }
+
+    #[inline(always)]
+    fn try_push_mask(&mut self, cycles: &mut i32) -> bool {
+        use native_resource_constants::{PUSH_NATIVE_COSTS, SHL_NATIVE_COST, SUB_NATIVE_COST};
+        use zk_ee::system::evm::EvmStackInterface;
+        const GAS: u64 = 5 * gas_constants::VERYLOW;
+        // The first step has already been paid. Reserve all three transient
+        // slots and both budgets before skipping any intermediate state.
+        const NATIVE: u64 =
+            4 * STEP_NATIVE_COST + 3 * PUSH_NATIVE_COSTS[1] + SHL_NATIVE_COST + SUB_NATIVE_COST;
+        let Some(width) = mask_width(self.code, self.pc) else {
+            return false;
+        };
+        if self.stack.len() > STACK_SIZE - 3 || !try_charge_sequence(self.resources, GAS, NATIVE) {
+            return false;
+        }
+        self.stack
+            .push(&low_mask(width))
+            .expect("three slots available");
+        self.pc += 7;
+        *cycles += 4;
+        true
+    }
+}
+
+#[inline(always)]
+fn push_jump(code: &[u8], start: usize) -> Option<(usize, bool)> {
+    let &[hi, lo, branch] = code.get(start..)?.first_chunk::<3>()?;
+    let conditional = match branch {
+        opcodes::JUMP => false,
+        opcodes::JUMPI => true,
+        _ => return None,
+    };
+    Some((usize::from(u16::from_be_bytes([hi, lo])), conditional))
+}
+
+#[inline(always)]
+fn mask_width(code: &[u8], start: usize) -> Option<u8> {
+    use opcodes::{PUSH1, SHL, SUB};
+    if code.get(start) != Some(&1) {
+        return None;
+    }
+    match code.get(start..)?.first_chunk::<7>()? {
+        [1, PUSH1, 1, PUSH1, width, SHL, SUB] => Some(*width),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn low_mask(width: u8) -> U256 {
+    let full = usize::from(width / 64);
+    let partial = (1u64 << (width % 64)) - 1;
+    U256::from_limbs(core::array::from_fn(|i| {
+        if i < full {
+            u64::MAX
+        } else if i == full {
+            partial
+        } else {
+            0
+        }
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opcodes::{PUSH1, SHL, SUB};
+
+    #[test]
+    fn guarded_sequences_preserve_both_budgets_and_stack_on_fallback() {
+        use native_resource_constants::*;
+        use std::alloc::Global;
+        use zk_ee::reference_implementations::{BaseResources, DecreasingNative};
+        use zk_ee::system::{evm::EvmStackInterface, Computational, Resources};
+        type R = BaseResources<DecreasingNative>;
+        let fee = |gas, native| {
+            R::from_ergs_and_native(
+                Ergs(gas * ERGS_PER_GAS),
+                DecreasingNative::from_computational(native),
+            )
+        };
+        let mask = [1, PUSH1, 1, PUSH1, 160, SHL, SUB];
+        let jump = [0, 3, opcodes::JUMPI, opcodes::JUMPDEST];
+        let pop = [opcodes::POP];
+        for (code, gas, native, depth) in [
+            (
+                &mask[..],
+                15u64,
+                3 * PUSH_NATIVE_COSTS[1] + 4 * STEP_NATIVE_COST + SHL_NATIVE_COST + SUB_NATIVE_COST,
+                STACK_SIZE - 3,
+            ),
+            (
+                &jump[..],
+                14,
+                PUSH_NATIVE_COSTS[2]
+                    + 2 * STEP_NATIVE_COST
+                    + JUMPI_NATIVE_COST
+                    + JUMPDEST_NATIVE_COST,
+                1,
+            ),
+            (&pop[..], 4, 2 * POP_NATIVE_COST + STEP_NATIVE_COST, 2),
+        ] {
+            let invalid_depth = match code.len() {
+                1 => 1,
+                4 => STACK_SIZE,
+                _ => STACK_SIZE - 2,
+            };
+            for (g, n, depth, expected) in [
+                (gas - 1, native, depth, false),
+                (gas, native - 1, depth, false),
+                (gas, native, invalid_depth, false),
+                (gas, native, depth, true),
+            ] {
+                let mut stack = EvmStack::new_in(Global);
+                for _ in 0..depth {
+                    stack.push_one().unwrap();
+                }
+                let mut resources = fee(g, n);
+                let mut seq = Sequence {
+                    stack: &mut stack,
+                    resources: &mut resources,
+                    code,
+                    pc: 0,
+                };
+                let mut cycles = 0;
+                let success = match code.len() {
+                    1 => seq.try_pop_pair(&mut cycles),
+                    4 => seq.try_push_jump(&mut cycles, |dest| dest == 3),
+                    _ => seq.try_push_mask(&mut cycles),
+                };
+                assert_eq!(success, expected);
+                if success {
+                    assert_eq!(*seq.resources, fee(0, 0));
+                    assert_eq!(seq.pc, code.len());
+                    let (count, remaining) = match code.len() {
+                        1 => (1, 0),
+                        4 => (2, 0),
+                        _ => (4, STACK_SIZE - 2),
+                    };
+                    assert_eq!((cycles, seq.stack.len()), (count, remaining));
+                } else {
+                    assert_eq!(*seq.resources, fee(g, n));
+                    assert_eq!((cycles, seq.pc, seq.stack.len()), (0, 0, depth));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn push_jump_matches_only_complete_immediates_and_jump_opcodes() {
+        for branch in 0..=u8::MAX {
+            let code = [opcodes::PUSH2, 0xab, 0xcd, branch];
+            let expected = match branch {
+                opcodes::JUMP => Some((0xabcd, false)),
+                opcodes::JUMPI => Some((0xabcd, true)),
+                _ => None,
+            };
+            assert_eq!(push_jump(&code, 1), expected);
+            for end in 0..4 {
+                assert_eq!(push_jump(&code[..end], 1), None);
+            }
+        }
+    }
+
+    #[test]
+    fn push_mask_needs_the_entire_sequence_and_sets_the_low_bits() {
+        for width in 0..=u8::MAX {
+            let code = [1, PUSH1, 1, PUSH1, width, SHL, SUB];
+            assert_eq!(mask_width(&code, 0), Some(width));
+            for i in 0..7 {
+                let mut changed = code;
+                changed[i] ^= 1;
+                if i != 4 {
+                    assert_eq!(mask_width(&changed, 0), None);
+                }
+                assert_eq!(mask_width(&code[..i], 0), None);
+            }
+            for (i, limb) in low_mask(width).as_limbs().iter().enumerate() {
+                for j in 0..64 {
+                    assert_eq!((limb >> j) & 1 == 1, i * 64 + j < usize::from(width));
+                }
+            }
+        }
     }
 }
