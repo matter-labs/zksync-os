@@ -604,6 +604,14 @@ impl<const N: usize> StateRootView<EthereumIOTypesConfig> for FlatStorageCommitm
         let mut current_hashes_buffer = Vec::with_capacity_in(buffer_size, allocator.clone());
         let mut next_hashes_buffer = Vec::with_capacity_in(buffer_size, allocator.clone());
 
+        // A merged subtree keeps its leftmost leaf's proof. The cache
+        // is immutable throughout the fold, so carry the path with it.
+        type Branch<'p, const N: usize> = (
+            u64,
+            (u64, &'p [Bytes32; N]),
+            Option<Bytes32>,
+            Option<Bytes32>,
+        );
         for (index, (leaf, modification)) in index_to_leaf_cache.iter() {
             let leaf_hash = hasher.hash_leaf(&leaf.leaf);
             let updated_hash = if let Some(modification) = modification.as_ref() {
@@ -621,12 +629,20 @@ impl<const N: usize> StateRootView<EthereumIOTypesConfig> for FlatStorageCommitm
                 None
             };
 
-            current_hashes_buffer.push((*index, *index, Some(leaf_hash), updated_hash));
+            current_hashes_buffer.push((
+                *index,
+                (*index, leaf.path.as_ref()),
+                Some(leaf_hash),
+                updated_hash,
+            ));
         }
         // append new writes
         for (index, new_leaf) in new_writes.into_iter() {
             let leaf_hash = hasher.hash_leaf(&new_leaf);
-            current_hashes_buffer.push((index, index, None, Some(leaf_hash)));
+            let path = index_to_leaf_cache
+                .get(&index)
+                .map_or(empty_hashes.as_ref(), |(leaf, _)| leaf.path.as_ref());
+            current_hashes_buffer.push((index, (index, path), None, Some(leaf_hash)));
         }
 
         // then merge
@@ -636,19 +652,15 @@ impl<const N: usize> StateRootView<EthereumIOTypesConfig> for FlatStorageCommitm
             a & !1 == b & !1
         }
 
-        let process_single = |a: &(u64, u64, Option<Bytes32>, Option<Bytes32>),
-                              level: u32,
-                              dst: &mut Vec<(u64, u64, Option<Bytes32>, Option<Bytes32>), A>,
-                              hasher: &mut Blake2sStorageHasher| {
+        fn process_single<'p, const N: usize, A: Allocator>(
+            a: &Branch<'p, N>,
+            level: usize,
+            dst: &mut Vec<Branch<'p, N>, A>,
+            hasher: &mut Blake2sStorageHasher,
+        ) {
             let is_left = a.0 & 1 == 0;
-            let proof = match index_to_leaf_cache.get(&a.1) {
-                Some((leaf, _)) => &leaf.path[level as usize],
-                None => {
-                    // use default
-                    &empty_hashes[level as usize]
-                }
-            };
-
+            let (_, path) = a.1;
+            let proof = &path[level];
             let read_path = if let Some(read_path) = a.2.as_ref() {
                 let (left, right) = if is_left {
                     (read_path, proof)
@@ -677,14 +689,14 @@ impl<const N: usize> StateRootView<EthereumIOTypesConfig> for FlatStorageCommitm
 
             let index = a.0 >> 1;
             dst.push((index, a.1, read_path, write_path));
-        };
+        }
 
         for level in 0..N {
             assert!(!current_hashes_buffer.is_empty());
             if current_hashes_buffer.len() == 1 {
                 // just progress
                 let a = &current_hashes_buffer[0];
-                process_single(a, level as u32, &mut next_hashes_buffer, &mut hasher);
+                process_single(a, level, &mut next_hashes_buffer, &mut hasher);
 
                 current_hashes_buffer.clear();
                 core::mem::swap(&mut current_hashes_buffer, &mut next_hashes_buffer);
@@ -721,8 +733,10 @@ impl<const N: usize> StateRootView<EthereumIOTypesConfig> for FlatStorageCommitm
                             (Some(node_hash), empty_path, b_read_path)
                         }
                         (None, None) => {
-                            assert!(a.1 >= saved_next_free_slot);
-                            assert!(b.1 >= saved_next_free_slot);
+                            let (left_index, _) = a.1;
+                            let (right_index, _) = b.1;
+                            assert!(left_index >= saved_next_free_slot);
+                            assert!(right_index >= saved_next_free_slot);
                             (None, empty_path, empty_path)
                         }
                     };
@@ -755,15 +769,14 @@ impl<const N: usize> StateRootView<EthereumIOTypesConfig> for FlatStorageCommitm
                     }
                 } else {
                     // progress for `a`` only
-                    process_single(a, level as u32, &mut next_hashes_buffer, &mut hasher);
+                    process_single(a, level, &mut next_hashes_buffer, &mut hasher);
                 }
             }
 
             if last_merged == false {
                 // we need to progress last
-                let a: &(u64, u64, Option<Bytes32>, Option<Bytes32>) =
-                    current_hashes_buffer.last().unwrap();
-                process_single(a, level as u32, &mut next_hashes_buffer, &mut hasher);
+                let a = current_hashes_buffer.last().unwrap();
+                process_single(a, level, &mut next_hashes_buffer, &mut hasher);
             }
 
             current_hashes_buffer.clear();
