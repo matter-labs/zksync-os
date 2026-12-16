@@ -4,7 +4,7 @@ use self::commitment_and_proof_advice::{
 use super::DACommitmentGenerator;
 use arrayvec::ArrayVec;
 use basic_system::system_functions::point_evaluation::{
-    parse_g1_compressed, verify_kzg_proof, versioned_hash_for_kzg,
+    parse_g1_compressed, versioned_hash_for_kzg,
 };
 use crypto::ark_ff::Field;
 use crypto::ark_ff::One;
@@ -95,6 +95,7 @@ impl<O: IOOracle> DACommitmentGenerator<O> for BlobCommitmentGenerator {
 /// Please note, that `data` is not the blob itself, but data we encode into the blob.
 /// For encoding, we chunk `data` by 31 bytes and interpret each chunk as BE blob element.
 ///
+#[inline(never)]
 pub fn blob_versioned_hash_with_advisor(
     data: &[u8],
     advisor: &mut impl BlobCommitmentAndProofAdvisor,
@@ -112,8 +113,20 @@ pub fn blob_versioned_hash_with_advisor(
     let evaluation_point = calculate_evaluation_point(data, &versioned_hash);
     let opening_value = polynomial_evaluation::evaluate_blob_polynomial(data, &evaluation_point);
 
+    #[cfg(target_arch = "riscv64")]
     assert!(
-        verify_kzg_proof(
+        crypto::bls12_381::verify_blob_residue(
+            commitment,
+            proof,
+            evaluation_point.into_bigint(),
+            opening_value.into_bigint(),
+            advisor.read_residue(),
+        ),
+        "Failed to verify blob proof"
+    );
+    #[cfg(not(target_arch = "riscv64"))]
+    assert!(
+        basic_system::system_functions::point_evaluation::verify_kzg_proof(
             commitment,
             proof,
             evaluation_point.into_bigint(),
