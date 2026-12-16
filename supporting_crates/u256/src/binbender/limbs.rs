@@ -75,6 +75,64 @@ pub(super) fn lt(a: &[u64; 4], b: &[u64; 4]) -> bool {
     sub(a, b).1
 }
 
+/// Low four limbs of a × b. Each low half starts at i+j, each high half at i+j+1.
+#[inline(always)]
+pub(super) fn wrapping_mul(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    #[cfg(binbender_carry_ops)]
+    {
+        let (z0, z1, z2, z3): (u64, u64, u64, u64);
+        // SAFETY: register only. Each shifted row starts a fresh carry chain and
+        // discards overflow past limb three. MUL and MULHU preserve the carry.
+        unsafe {
+            core::arch::asm!(
+                "mul {z1}, {a0}, {b1}",
+                "mul {z2}, {a0}, {b2}",
+                "mul {z3}, {a0}, {z3}",
+                "mulhu {t}, {a0}, {b0}",
+                ".insn r 0x2b, 2, 0, {z1}, {z1}, {t}",
+                "mulhu {t}, {a0}, {b1}",
+                ".insn r 0x2b, 2, 1, {z2}, {z2}, {t}",
+                "mulhu {t}, {a0}, {b2}",
+                ".insn r 0x2b, 2, 1, {z3}, {z3}, {t}",
+                "mul {a0}, {a0}, {b0}",
+
+                "mul {t}, {a1}, {b0}",
+                ".insn r 0x2b, 2, 0, {z1}, {z1}, {t}",
+                "mul {t}, {a1}, {b1}",
+                ".insn r 0x2b, 2, 1, {z2}, {z2}, {t}",
+                "mul {t}, {a1}, {b2}",
+                ".insn r 0x2b, 2, 1, {z3}, {z3}, {t}",
+                "mulhu {t}, {a1}, {b0}",
+                ".insn r 0x2b, 2, 0, {z2}, {z2}, {t}",
+                "mulhu {t}, {a1}, {b1}",
+                ".insn r 0x2b, 2, 1, {z3}, {z3}, {t}",
+
+                "mul {t}, {a2}, {b0}",
+                ".insn r 0x2b, 2, 0, {z2}, {z2}, {t}",
+                "mul {t}, {a2}, {b1}",
+                ".insn r 0x2b, 2, 1, {z3}, {z3}, {t}",
+                "mulhu {t}, {a2}, {b0}",
+                "add {z3}, {z3}, {t}",
+                "mul {t}, {a3}, {b0}",
+                "add {z3}, {z3}, {t}",
+                a0 = inout(reg) a[0] => z0,
+                a1 = in(reg) a[1], a2 = in(reg) a[2], a3 = in(reg) a[3],
+                b0 = in(reg) b[0], b1 = in(reg) b[1], b2 = in(reg) b[2],
+                z3 = inout(reg) b[3] => z3,
+                z1 = out(reg) z1, z2 = out(reg) z2, t = out(reg) _,
+                options(pure, nomem, nostack)
+            );
+        }
+        [z0, z1, z2, z3]
+    }
+    #[cfg(not(binbender_carry_ops))]
+    {
+        Ruint::from_limbs(*a)
+            .wrapping_mul(Ruint::from_limbs(*b))
+            .into_limbs()
+    }
+}
+
 /// `a b` written to `product`, the low half first
 #[inline(always)]
 pub(super) fn widening_mul_into(

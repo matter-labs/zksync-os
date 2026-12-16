@@ -3,7 +3,7 @@
 //! What the EVM does often is written on the limbs: sums, differences and comparisons are carry
 //! chains and the 512-bit product is a routine on them (`limbs`), and a big-endian word is read
 //! and written as aligned machine words with `rev8` (`crypto::byte_order64`), as the target has
-//! no unaligned access. The rest (division, exponentiation and the truncated product) is
+//! no unaligned access. The rest (division and exponentiation) is
 //! `ruint`'s on the same limbs.
 //!
 //! It is selected by `cfg(binbender_carry_ops)`. Nothing in the type itself is specific to that
@@ -331,10 +331,9 @@ impl U256 {
         of
     }
 
-    // The truncated product is ten limb products without a carry chain to keep: `ruint`'s
     #[inline(always)]
     pub fn wrapping_mul_assign(&mut self, rhs: &Self) {
-        self.0 = self.ruint().wrapping_mul(rhs.ruint()).into_limbs();
+        self.0 = limbs::wrapping_mul(&self.0, &rhs.0);
     }
 
     #[inline(always)]
