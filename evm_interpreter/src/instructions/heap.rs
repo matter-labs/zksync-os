@@ -4,22 +4,6 @@ use super::*;
 use native_resource_constants::*;
 use zk_ee::system::System;
 
-#[inline(always)]
-fn load_heap_word(bytes: &[u8; 32]) -> U256 {
-    if cfg!(any(test, target_arch = "riscv64")) {
-        // Assemble bytes in big-endian order to avoid an unaligned load followed
-        // by a software byte swap on each limb.
-        let (words, _) = bytes.as_chunks::<8>();
-        U256::from_limbs(core::array::from_fn(|i| {
-            words[3 - i]
-                .iter()
-                .fold(0u64, |acc, &b| (acc << 8) | u64::from(b))
-        }))
-    } else {
-        U256::from_be_bytes(bytes)
-    }
-}
-
 impl<S: EthereumLikeTypes> Interpreter<'_, S> {
     pub fn mload(&mut self, system: &mut System<S>) -> InstructionResult {
         self.gas
@@ -28,7 +12,7 @@ impl<S: EthereumLikeTypes> Interpreter<'_, S> {
         let index = Self::cast_to_usize(stack_top, EvmError::InvalidOperandOOG.into())?;
         Self::resize_heap_implementation(&mut self.heap, &mut self.gas, index, 32)?;
         let bytes = self.heap[index..index + 32].first_chunk::<32>().unwrap();
-        let value = load_heap_word(bytes);
+        let value = load_word(bytes);
 
         if Self::PRINT_OPCODES {
             use core::fmt::Write;
@@ -130,12 +114,12 @@ mod tests {
         let bytes: [u8; 40] = core::array::from_fn(|i| (i as u8).wrapping_mul(175));
         for offset in 0..8 {
             let word = bytes[offset..].first_chunk::<32>().unwrap();
-            assert_eq!(load_heap_word(word), U256::from_be_bytes(word));
+            assert_eq!(load_word(word), U256::from_be_bytes(word));
         }
         for i in 0..256 {
             let mut word = [0; 32];
             word[i / 8] = 1 << (i % 8);
-            assert_eq!(load_heap_word(&word), U256::from_be_bytes(&word));
+            assert_eq!(load_word(&word), U256::from_be_bytes(&word));
         }
     }
 }

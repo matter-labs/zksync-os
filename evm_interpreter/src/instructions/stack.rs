@@ -1,6 +1,20 @@
 use super::*;
 use native_resource_constants::*;
 
+#[inline(always)]
+fn load_immediate(bytes: &[u8]) -> U256 {
+    match bytes.len() {
+        32 => load_word(bytes.first_chunk().unwrap()),
+        20 => U256::from_limbs([
+            load_limb(&bytes[12..20]),
+            load_limb(&bytes[4..12]),
+            load_limb(&bytes[..4]),
+            0,
+        ]),
+        _ => unreachable!(),
+    }
+}
+
 impl<S: EthereumLikeTypes> Interpreter<'_, S> {
     pub fn pop(&mut self) -> InstructionResult {
         self.gas
@@ -80,6 +94,14 @@ impl<S: EthereumLikeTypes> Interpreter<'_, S> {
             .spend_gas_and_native(gas_constants::VERYLOW, PUSH_NATIVE_COSTS[N])?;
         let start = self.instruction_pointer;
 
+        if cfg!(target_arch = "riscv64") && (N == 20 || N == 32) {
+            if let Some(bytes) = self.bytecode.get(start..start + N) {
+                let value = load_immediate(bytes);
+                self.instruction_pointer += N;
+                return self.stack.push(&value);
+            }
+        }
+
         let mut value = U256::zero();
 
         match self.bytecode.get(start) {
@@ -116,5 +138,24 @@ impl<S: EthereumLikeTypes> Interpreter<'_, S> {
         self.gas
             .spend_gas_and_native(gas_constants::VERYLOW, SWAP_NATIVE_COST)?;
         self.stack.swap(N)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_and_word_pushes_are_left_zero_extended() {
+        for len in [20, 32] {
+            for bit in 0..8 * len {
+                let mut padded = [0; 32];
+                padded[32 - len + bit / 8] = 1 << (bit % 8);
+                assert_eq!(
+                    load_immediate(&padded[32 - len..]),
+                    U256::from_be_bytes(&padded)
+                );
+            }
+        }
     }
 }

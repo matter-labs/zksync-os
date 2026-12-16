@@ -150,16 +150,14 @@ impl<S: EthereumLikeTypes> Interpreter<'_, S> {
         let stack_top = self.stack.top_mut()?;
         let value = match stack_top.try_to_usize() {
             Some(index) if index < self.calldata.len() => {
-                let have_bytes = 32.min(self.calldata.len() - index);
-                let mut bytes = Bytes32::ZERO;
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        self.calldata.as_ptr().add(index),
-                        bytes.as_u8_array_mut().as_mut_ptr(),
-                        have_bytes,
-                    )
+                let tail = &self.calldata[index..];
+                if let Some(bytes) = tail.first_chunk::<32>() {
+                    load_word(bytes)
+                } else {
+                    let mut padded = [0; 32];
+                    padded[..tail.len()].copy_from_slice(tail);
+                    load_word(&padded)
                 }
-                U256::from_be_bytes(bytes.as_u8_array_ref())
             }
             // virtual zero-pad: no index, or index past the end of calldata
             _ => U256::zero(),
