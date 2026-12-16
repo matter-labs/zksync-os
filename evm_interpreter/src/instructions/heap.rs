@@ -1,9 +1,24 @@
 use crate::gas::gas_utils;
 
 use super::*;
-use core::ops::DerefMut;
 use native_resource_constants::*;
 use zk_ee::system::System;
+
+#[inline(always)]
+fn load_heap_word(bytes: &[u8; 32]) -> U256 {
+    if cfg!(any(test, target_arch = "riscv64")) {
+        // Assemble bytes in big-endian order to avoid an unaligned load followed
+        // by a software byte swap on each limb.
+        let (words, _) = bytes.as_chunks::<8>();
+        U256::from_limbs(core::array::from_fn(|i| {
+            words[3 - i]
+                .iter()
+                .fold(0u64, |acc, &b| (acc << 8) | u64::from(b))
+        }))
+    } else {
+        U256::from_be_bytes(bytes)
+    }
+}
 
 impl<S: EthereumLikeTypes> Interpreter<'_, S> {
     pub fn mload(&mut self, system: &mut System<S>) -> InstructionResult {
@@ -12,13 +27,8 @@ impl<S: EthereumLikeTypes> Interpreter<'_, S> {
         let stack_top = self.stack.top_mut()?;
         let index = Self::cast_to_usize(stack_top, EvmError::InvalidOperandOOG.into())?;
         Self::resize_heap_implementation(&mut self.heap, &mut self.gas, index, 32)?;
-        let mut value = U256::zero();
-        unsafe {
-            let src = self.heap.deref_mut().as_ptr().add(index);
-            let dst = value.as_limbs_mut().as_mut_ptr().cast::<u8>();
-            core::ptr::copy_nonoverlapping(src, dst, 32);
-            value.bytereverse();
-        }
+        let bytes = self.heap[index..index + 32].first_chunk::<32>().unwrap();
+        let value = load_heap_word(bytes);
 
         if Self::PRINT_OPCODES {
             use core::fmt::Write;
@@ -108,5 +118,24 @@ impl<S: EthereumLikeTypes> Interpreter<'_, S> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heap_word_loads_match_big_endian_at_every_alignment() {
+        let bytes: [u8; 40] = core::array::from_fn(|i| (i as u8).wrapping_mul(175));
+        for offset in 0..8 {
+            let word = bytes[offset..].first_chunk::<32>().unwrap();
+            assert_eq!(load_heap_word(word), U256::from_be_bytes(word));
+        }
+        for i in 0..256 {
+            let mut word = [0; 32];
+            word[i / 8] = 1 << (i % 8);
+            assert_eq!(load_heap_word(&word), U256::from_be_bytes(&word));
+        }
     }
 }
