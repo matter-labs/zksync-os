@@ -135,12 +135,12 @@ proptest! {
     }
 
     #[test]
-    fn bitwise_and_shifts(x in value(), y in value(), s: u32, small in 0u32..300) {
+    fn bitwise_and_shifts(x in value(), y in value(), s: u32) {
         same!(|x, y| { x ^= &y; *x.as_limbs() });
         same!(|x, y| { x &= &y; *x.as_limbs() });
         same!(|x, y| { x |= &y; *x.as_limbs() });
         same!(|x| { x.not_mut(); *x.as_limbs() });
-        for shift in [s, small] {
+        for shift in (0..=256).chain([s, u32::MAX]) {
             same!(|x| { x >>= shift; *x.as_limbs() });
             same!(|x| { x <<= shift; *x.as_limbs() });
             same!(|x| { x.arithmetic_shr_assign(shift as usize); *x.as_limbs() });

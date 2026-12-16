@@ -86,7 +86,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         self.stack.push_zero()
     }
 
-    /// Fold mask construction and immediate addition only when every
+    /// Fold masks, shifts and immediate addition only when every
     /// intermediate push fits and the entire sequence can be charged.
     #[inline(always)]
     pub fn push1(&mut self) -> InstructionResult {
@@ -96,19 +96,37 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
             && TypeId::of::<S::Resources>() == TypeId::of::<GasOnlyResources>()
         {
             const { assert!(crate::CODE_PADDING_BYTES >= 7) }
-            const GAS: u64 = 5 * gas_constants::VERYLOW;
+            const MASK_GAS: u64 = 5 * gas_constants::VERYLOW;
+            const PAIR_GAS: u64 = 2 * gas_constants::VERYLOW;
             // SAFETY: the next seven bytes are in the code or its STOP padding.
             let p = unsafe { &*self.ip.cast::<[u8; 7]>() };
-            if p[0] == 1
-                && p[1] == opcodes::PUSH1
+            if matches!(p[1], opcodes::ADD | opcodes::SHL..=opcodes::SAR)
+                && self.stack.depth.wrapping_sub(1) < crate::STACK_SIZE - 1
+                && self.gas_left() >= PAIR_GAS
+            {
+                super::hot::spend_gas(&mut self.resources, PAIR_GAS)?;
+                self.ip = self.ip.wrapping_add(2);
+                let top = self.stack.top_mut()?;
+                let immediate = u32::from(p[0]);
+                match p[1] {
+                    opcodes::ADD => *top += &U256::from_limbs([u64::from(immediate), 0, 0, 0]),
+                    opcodes::SHL => *top <<= immediate,
+                    opcodes::SHR => *top >>= immediate,
+                    _ => top.arithmetic_shr_assign(immediate as usize),
+                }
+                return Ok(());
+            }
+
+            if p[1] == opcodes::PUSH1
+                && p[0] == 1
                 && p[2] == 1
                 && p[3] == opcodes::PUSH1
                 && p[5] == opcodes::SHL
                 && p[6] == opcodes::SUB
                 && self.stack.depth <= crate::STACK_SIZE - 3
-                && self.gas_left() >= GAS
+                && self.gas_left() >= MASK_GAS
             {
-                super::hot::spend_gas(&mut self.resources, GAS)?;
+                super::hot::spend_gas(&mut self.resources, MASK_GAS)?;
                 self.ip = self.ip.wrapping_add(7);
                 let width = p[4];
                 let partial = (1u64 << (width & 63)) - 1;
@@ -124,7 +142,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
 
             // In PUSH1 k DUPn ADD, k occupies the first slot when DUPn
             // executes. The source is therefore n - 1 slots below the old sp.
-            if p[2] == opcodes::ADD && (opcodes::DUP2..=opcodes::DUP16).contains(&p[1]) {
+            if (opcodes::DUP2..=opcodes::DUP16).contains(&p[1]) && p[2] == opcodes::ADD {
                 let depth = usize::from(p[1] - opcodes::DUP1);
                 const COST: u64 = 3 * gas_constants::VERYLOW;
                 if self.stack.depth >= depth

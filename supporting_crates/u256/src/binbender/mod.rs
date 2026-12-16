@@ -3,7 +3,7 @@
 //! What the EVM does often is written on the limbs: sums, differences and comparisons are carry
 //! chains and the 512-bit product is a routine on them (`limbs`), and a big-endian word is read
 //! and written as aligned machine words with `rev8` (`crypto::byte_order64`), as the target has
-//! no unaligned access. The rest (division, exponentiation, shifts, the truncated product) is
+//! no unaligned access. The rest (division, exponentiation and the truncated product) is
 //! `ruint`'s on the same limbs.
 //!
 //! It is selected by `cfg(binbender_carry_ops)`. Nothing in the type itself is specific to that
@@ -594,7 +594,34 @@ impl U256 {
 
     #[inline(always)]
     pub fn arithmetic_shr_assign(&mut self, shift: usize) {
-        self.0 = self.ruint().arithmetic_shr(shift).into_limbs();
+        let sign = (self.0[3] as i64 >> 63) as u64;
+        self.shift_right(shift, sign);
+    }
+
+    /// Fill with zero for SHR or copies of the original sign bit for SAR.
+    #[inline(always)]
+    fn shift_right(&mut self, shift: usize, fill: u64) {
+        let [a, b, c, d] = self.0;
+        let words = match shift / 64 {
+            0 => [a, b, c, d],
+            1 => [b, c, d, fill],
+            2 => [c, d, fill, fill],
+            3 => [d, fill, fill, fill],
+            _ => [fill; 4],
+        };
+        let bits = shift % 64;
+        self.0 = if bits == 0 {
+            words
+        } else {
+            let [a, b, c, d] = words;
+            let back = 64 - bits;
+            [
+                a >> bits | b << back,
+                b >> bits | c << back,
+                c >> bits | d << back,
+                d >> bits | fill << back,
+            ]
+        };
     }
 }
 
@@ -706,22 +733,36 @@ impl<'a> BitOrAssign<&'a U256> for U256 {
 }
 
 impl ShrAssign<u32> for U256 {
-    // The shifts stay `ruint`'s: a version on the limbs here (a zero-padded window read at
-    // `rhs / 64`) measured more cycles for SHL than this.
     #[inline(always)]
     fn shr_assign(&mut self, rhs: u32) {
-        let mut value = self.ruint();
-        value.shr_assign(rhs);
-        self.0 = value.into_limbs();
+        self.shift_right(rhs as usize, 0);
     }
 }
 
 impl ShlAssign<u32> for U256 {
     #[inline(always)]
     fn shl_assign(&mut self, rhs: u32) {
-        let mut value = self.ruint();
-        value.shl_assign(rhs);
-        self.0 = value.into_limbs();
+        let [a, b, c, d] = self.0;
+        let words = match rhs / 64 {
+            0 => [a, b, c, d],
+            1 => [0, a, b, c],
+            2 => [0, 0, a, b],
+            3 => [0, 0, 0, a],
+            _ => [0; 4],
+        };
+        let bits = rhs % 64;
+        self.0 = if bits == 0 {
+            words
+        } else {
+            let [a, b, c, d] = words;
+            let back = 64 - bits;
+            [
+                a << bits,
+                b << bits | a >> back,
+                c << bits | b >> back,
+                d << bits | c >> back,
+            ]
+        };
     }
 }
 
