@@ -106,6 +106,9 @@ mod tests {
                 op::EQ => 45,
                 op::LT | op::GT => 48,
                 op::AND => 50,
+                op::OR => 71,
+                op::XOR => 72,
+                op::NOT => 73,
                 op::SUB => 60,
                 op::PUSH4 => 61,
                 op::MLOAD => 62,
@@ -121,6 +124,8 @@ mod tests {
     #[test]
     fn each_fee_matches_the_interpreter_including_intermediate_steps() {
         assert_eq!(LT_NATIVE_COST, GT_NATIVE_COST);
+        assert_eq!(AND_NATIVE_COST, OR_NATIVE_COST);
+        assert_eq!(AND_NATIVE_COST, XOR_NATIVE_COST);
         let fees = SOURCE
             .lines()
             .filter_map(|l| l.trim().strip_prefix("fee "))
@@ -145,6 +150,14 @@ mod tests {
                 PUSH_NATIVE_COSTS[1] + ADD_NATIVE_COST + STEP_NATIVE_COST,
             ),
             (VERYLOW, PUSH_NATIVE_COSTS[1]),
+            (
+                2 * VERYLOW,
+                PUSH_NATIVE_COSTS[1] + SHL_NATIVE_COST + STEP_NATIVE_COST,
+            ),
+            (
+                2 * VERYLOW,
+                PUSH_NATIVE_COSTS[1] + SHR_NATIVE_COST + STEP_NATIVE_COST,
+            ),
             (
                 VERYLOW + MID + JUMPDEST,
                 PUSH_NATIVE_COSTS[2]
@@ -179,6 +192,7 @@ mod tests {
             (VERYLOW, EQ_NATIVE_COST),
             (VERYLOW, LT_NATIVE_COST),
             (VERYLOW, AND_NATIVE_COST),
+            (VERYLOW, NOT_NATIVE_COST),
             (VERYLOW, SUB_NATIVE_COST),
             (VERYLOW, PUSH_NATIVE_COSTS[4]),
             (VERYLOW, MLOAD_NATIVE_COST),

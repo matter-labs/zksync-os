@@ -64,8 +64,8 @@ j 32f
 20:
     .dword 99f, 43f, 99f, 60f, 99f, 99f, 99f, 99f
     .dword 99f, 99f, 99f, 99f, 99f, 99f, 99f, 99f
-    .dword 48f, 48f, 99f, 99f, 45f, 44f, 50f, 99f
-    .dword 99f, 99f, 99f, 99f, 99f, 99f, 99f, 99f
+    .dword 48f, 48f, 99f, 99f, 45f, 44f, 50f, 71f
+    .dword 72f, 73f, 99f, 99f, 99f, 99f, 99f, 99f
     .dword 99f, 99f, 99f, 99f, 99f, 99f, 99f, 99f
     .dword 99f, 99f, 99f, 99f, 99f, 99f, 99f, 99f
     .dword 99f, 99f, 99f, 99f, 99f, 99f, 99f, 99f
@@ -168,6 +168,10 @@ j 32f
     lbu {z}, 2({ip})
     li {y}, 1
     beq {y}, {z}, 68f
+    li {y}, 0x1b
+    beq {y}, {z}, 74f
+    li {y}, 0x1c
+    beq {y}, {z}, 75f
     addi {y}, {z}, -129
     sltiu {t}, {y}, 15
     beqz {t}, 69f
@@ -206,6 +210,54 @@ j 32f
     fee 3,50
     store_u64 {x}
     advance 2
+
+// PUSH1 followed by SHL or SHR. Move whole limbs, then transfer
+// bits between adjacent limbs. Shift zero needs no cross-limb OR.
+.macro shift first,second,third,last,opposite,direction
+    ld {y}, \first({top})
+    ld {z}, \second({top})
+    ld {w}, \third({top})
+    ld {t}, \last({top})
+76:
+    sltiu {op}, {x}, 64
+    bnez {op}, 77f
+    mv {t}, {w}
+    mv {w}, {z}
+    mv {z}, {y}
+    li {y}, 0
+    addi {x}, {x}, -64
+    j 76b
+77:
+    beqz {x}, 78f
+    \direction {t}, {t}, {x}
+    neg {op}, {x}
+    \opposite {op}, {w}, {op}
+    or {t}, {t}, {op}
+    \direction {w}, {w}, {x}
+    neg {op}, {x}
+    \opposite {op}, {z}, {op}
+    or {w}, {w}, {op}
+    \direction {z}, {z}, {x}
+    neg {op}, {x}
+    \opposite {op}, {y}, {op}
+    or {z}, {z}, {op}
+    \direction {y}, {y}, {x}
+78:
+    sd {y}, \first({top})
+    sd {z}, \second({top})
+    sd {w}, \third({top})
+    sd {t}, \last({top})
+    advance 3
+.endm
+74:
+    beq {top}, {bottom}, 99f
+    fee 6,230
+    shift -32,-24,-16,-8,srl,sll
+75:
+    beq {top}, {bottom}, 99f
+    fee 6,220
+    shift -8,-16,-24,-32,sll,srl
+.purgem shift
 
 38: // PUSH2
     bgeu {top}, {cap}, 99f
@@ -362,16 +414,32 @@ j 32f
     xor {x}, {x}, {y}
     j 47b
 
-50: // AND
+.macro bitwise label,operation
+\label:
     need 2
     fee 3,70
     .irp i,-8,-16,-24,-32
     ld {x}, \i({top})
     ld {y}, (\i-32)({top})
-    and {x}, {x}, {y}
+    \operation {x}, {x}, {y}
     sd {x}, (\i-32)({top})
     .endr
     addi {top}, {top}, -32
+    advance
+.endm
+    bitwise 50,and
+    bitwise 71,or
+    bitwise 72,xor
+.purgem bitwise
+
+73: // NOT
+    beq {top}, {bottom}, 99f
+    fee 3,60
+    .irp i,-8,-16,-24,-32
+    ld {x}, \i({top})
+    not {x}, {x}
+    sd {x}, \i({top})
+    .endr
     advance
 
 60: // SUB
