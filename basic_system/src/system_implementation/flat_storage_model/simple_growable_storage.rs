@@ -126,9 +126,10 @@ impl FlatStorageHasher for Blake2sStorageHasher {
     }
 
     fn hash_node(&mut self, left_node: &Bytes32, right_node: &Bytes32) -> Bytes32 {
-        self.hasher.update(left_node.as_u8_array_ref());
-        self.hasher.update(right_node.as_u8_array_ref());
-        Bytes32::from_array(self.hasher.finalize_reset())
+        Bytes32::from_array(self.hasher.hash_node(
+            left_node.as_u8_array_ref(),
+            right_node.as_u8_array_ref(),
+        ))
     }
 }
 
