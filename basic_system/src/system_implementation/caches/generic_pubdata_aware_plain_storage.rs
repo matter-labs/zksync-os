@@ -176,17 +176,15 @@ impl<
         // the real warm-up charge below cannot fail. The bound is data-independent
         // and warmth is rollback-aware, so the gate is identical across sequencer
         // and proving and never depends on cache-entry presence.
-        let is_cold = match cache.get(key) {
-            Some(item) => !item.current().metadata().considered_warm(current_tx_id),
-            None => true,
-        };
-        if is_cold {
+        let check_cold = |resources: &R| {
             let mut probe = resources.clone();
-            resources_policy.charge_cold_storage_read_extra(ee_type, &mut probe, true)?;
-        }
-
+            resources_policy.charge_cold_storage_read_extra(ee_type, &mut probe, true)
+        };
+        let mut inserted = false;
         cache
             .get_or_insert(key, || {
+                check_cold(resources)?;
+                inserted = true;
                 // Element doesn't exist in cache yet, initialize it.
                 // Cold access charging happens at warm-up below: the initial
                 // record persists even if the inserting transaction is dropped
@@ -216,6 +214,9 @@ impl<
                 // Warm up element according to EVM rules if needed
                 let is_warm_read = x.current().metadata().considered_warm(current_tx_id);
                 if is_warm_read == false {
+                    if !inserted {
+                        check_cold(resources)?;
+                    }
                     // The NEW read extra (tree non-inclusion check) is charged once
                     // per slot per block; later cold accesses pay EXISTING. "Already
                     // paid" is tracked in metadata so that it rolls back together

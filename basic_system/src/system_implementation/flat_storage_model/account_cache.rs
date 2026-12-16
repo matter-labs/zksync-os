@@ -254,43 +254,35 @@ impl<
         // charge below cannot fail. The bound is data-independent and warmth is
         // rollback-aware, so the gate is identical across sequencer and proving and
         // never depends on cache-entry presence.
-        let current_tx_id = self.current_tx_id;
-        let (is_cold, is_missing) = match self.cache.get(address.into()) {
-            Some(item) => (
-                !item
-                    .current()
-                    .metadata()
-                    .basic
-                    .considered_warm(current_tx_id),
-                false,
-            ),
-            None => (true, true),
-        };
-        if is_cold {
+        let check_cold = |resources: &R, policy: &P| -> Result<(), SystemError> {
             let mut probe = resources.clone();
             Self::charge_ergs_for_cold_access(ee_type, &mut probe, address, is_selfdestruct)?;
             Self::charge_native_for_cold_access(
                 ee_type,
                 &mut probe,
                 true,
-                &storage.0.resources_policy,
+                policy,
             )?;
             BytecodeAndAccountDataPreimagesStorage::<R, A>::charge_decommitment_native_cost(
                 &mut probe,
                 AccountProperties::ENCODED_SIZE,
             )?;
-        }
+            Ok(())
+        };
 
-        // Every cached account can produce at most one final account snapshot.
-        // Precharge it before materialization so raw entries retained by this or
-        // later invalid candidates can never consume finalization headroom.
-        if is_missing {
-            preimages_cache
-                .reserve_preimage_for_block_finalization(AccountProperties::ENCODED_SIZE)?;
-        }
-
+        // Search once. On a miss the gate must precede reservation and IO.
+        // On a cold hit it must precede even marking the entry observed.
+        let mut is_missing = false;
         self.cache
             .get_or_insert(address.into(), || {
+                check_cold(resources, &storage.0.resources_policy)?;
+                is_missing = true;
+                // A retained account can produce one final snapshot, even
+                // if the candidate that materializes it is later dropped.
+                preimages_cache.reserve_preimage_for_block_finalization(
+                    AccountProperties::ENCODED_SIZE,
+                )?;
+
                 // Element doesn't exist in cache yet, initialize it.
                 // Cold access charging happens at warm-up below: the initial
                 // record persists even if the inserting transaction is dropped
@@ -349,6 +341,9 @@ impl<
                     .metadata()
                     .basic
                     .considered_warm(self.current_tx_id);
+                if !is_missing && !is_warm {
+                    check_cold(resources, &storage.0.resources_policy)?;
+                }
                 if observe {
                     x.element_properties_mut().mark_value_as_observed();
                 }
@@ -1504,6 +1499,60 @@ mod tests {
                 _ => Err(internal_error!("unexpected oracle query in test")),
             }
         }
+    }
+
+    #[test]
+    fn cold_probe_precedes_reservation_and_hits_still_charge() {
+        let mut storage: TestStorage = NewStorageWithAccountPropertiesUnderHash(
+            GenericPubdataAwarePlainStorage::new_from_parts(
+                Global,
+                EthereumLikeStorageAccessCostModel,
+            ),
+        );
+        let mut preimages =
+            BytecodeAndAccountDataPreimagesStorage::<TestResources, Global>::new_from_parts(Global);
+        let mut accounts = TestAccountCache::new_from_parts(Global);
+        let address = B160::from_limbs([0x1234, 0, 0]);
+        let limited = || TestResources::from_ergs_and_native(
+            Ergs::FORMAL_INFINITE,
+            DecreasingNative::from_computational(WARM_ACCOUNT_CACHE_ACCESS_NATIVE_COST),
+        );
+        storage.begin_new_tx();
+        accounts.begin_new_tx();
+        let initial = preimages.estimated_retained_bytes();
+        let mut oracle = EmptyAccountOracle;
+        macro_rules! read {
+            ($resources:expr) => {
+                accounts.materialize_element::<false>(
+                    ExecutionEnvironmentType::NoEE,
+                    $resources,
+                    &address,
+                    &mut storage,
+                    &mut preimages,
+                    &mut oracle,
+                    false,
+                    true,
+                )
+            };
+        }
+        let mut budget = limited();
+        assert!(read!(&mut budget).is_err());
+        assert_eq!(budget.native().as_u64(), 0);
+        assert!(accounts.cache.get((&address).into()).is_none());
+        assert_eq!(preimages.estimated_retained_bytes(), initial);
+
+        let mut ample = TestResources::FORMAL_INFINITE;
+        assert!(read!(&mut ample).is_ok());
+        let retained = preimages.estimated_retained_bytes();
+        assert!(retained > initial);
+        assert!(read!(&mut limited()).is_ok());
+
+        accounts.begin_new_tx();
+        storage.begin_new_tx();
+        assert!(read!(&mut limited()).is_err());
+        assert!(read!(&mut limited()).is_err());
+        assert!(read!(&mut ample).is_ok());
+        assert_eq!(preimages.estimated_retained_bytes(), retained);
     }
 
     #[test]
