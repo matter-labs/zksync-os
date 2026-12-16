@@ -120,10 +120,10 @@ full_statement_verifier = { git = "https://github.com/matter-labs/zksync-airbend
 cli = { git = "https://github.com/matter-labs/zksync-airbender-private", branch = "di/fix/87680-fri-fix-dev" }
 gpu_prover = { git = "https://github.com/matter-labs/zksync-airbender-private", branch = "di/fix/87680-fri-fix-dev" }
 
-airbender-guest = { git = "https://github.com/matter-labs/airbender-platform", rev = "3166fa17da4a3a017f4865a86e1efdc8bce223f5" }
-airbender-host = { git = "https://github.com/matter-labs/airbender-platform", rev = "3166fa17da4a3a017f4865a86e1efdc8bce223f5", default-features = false }
-airbender-sdk = { git = "https://github.com/matter-labs/airbender-platform", rev = "3166fa17da4a3a017f4865a86e1efdc8bce223f5" }
-crypto = { git = "https://github.com/matter-labs/airbender-platform", rev = "3166fa17da4a3a017f4865a86e1efdc8bce223f5", package = "airbender-crypto", default-features = false }
+airbender-guest = { git = "https://github.com/matter-labs/airbender-platform", rev = "513aca56ff64557519f16f16ed959a73037aed87" }
+airbender-host = { git = "https://github.com/matter-labs/airbender-platform", rev = "513aca56ff64557519f16f16ed959a73037aed87", default-features = false }
+airbender-sdk = { git = "https://github.com/matter-labs/airbender-platform", rev = "513aca56ff64557519f16f16ed959a73037aed87" }
+crypto = { git = "https://github.com/matter-labs/airbender-platform", rev = "513aca56ff64557519f16f16ed959a73037aed87", package = "airbender-crypto", default-features = false }
 
 seq-macro = { version = "0.3.6", default-features = false }
 
