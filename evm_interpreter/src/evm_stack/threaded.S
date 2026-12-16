@@ -21,10 +21,13 @@
     addi {t}, {bottom}, (32 * \n)
     bltu {top}, {t}, 99f
 .endm
-.macro lookahead tmp,n,miss
-    sub \tmp, {end}, {ip}
-    sltiu \tmp, \tmp, (\n+1)
+.macro remaining tmp,n,miss
+    sltiu \tmp, {w}, (\n+1)
     bnez \tmp, \miss
+.endm
+.macro lookahead tmp,n,miss
+    sub {w}, {end}, {ip}
+    remaining \tmp, \n, \miss
 .endm
 .macro advance bytes=1
     addi {ip}, {ip}, \bytes
@@ -121,11 +124,12 @@ j 32f
 
 37: // PUSH1
     bgeu {top}, {cap}, 99f
-    lookahead {x}, 1, 99f
+    sub {w}, {end}, {ip}
+    remaining {x}, 1, 99f
     lbu {x}, 1({ip})
     li {t}, 1
     bne {x}, {t}, 57f
-    lookahead {t}, 7, 57f
+    remaining {t}, 7, 57f
     .irp i,2,4
     lbu {t}, \i({ip})
     li {y}, 0x60
@@ -164,7 +168,7 @@ j 32f
     addi {top}, {top}, 32
     advance 8
 57:
-    lookahead {t}, 2, 69f
+    remaining {t}, 2, 69f
     lbu {z}, 2({ip})
     li {y}, 1
     beq {y}, {z}, 68f
@@ -175,7 +179,7 @@ j 32f
     addi {y}, {z}, -129
     sltiu {t}, {y}, 15
     beqz {t}, 69f
-    lookahead {t}, 3, 69f
+    remaining {t}, 3, 69f
     lbu {t}, 3({ip})
     li {z}, 1
     bne {t}, {z}, 69f
@@ -261,12 +265,13 @@ j 32f
 
 38: // PUSH2
     bgeu {top}, {cap}, 99f
-    lookahead {x}, 2, 99f
+    sub {w}, {end}, {ip}
+    remaining {x}, 2, 99f
     lbu {x}, 1({ip})
     lbu {y}, 2({ip})
     slli {x}, {x}, 8
     or {x}, {x}, {y}
-    lookahead {y}, 3, 53f
+    remaining {y}, 3, 53f
     lbu {z}, 3({ip})
     li {y}, 0x57
     beq {y}, {z}, 51f
@@ -625,6 +630,7 @@ j 32f
 .purgem need
 .purgem advance
 .purgem lookahead
+.purgem remaining
 .purgem store_u64
 .purgem landing
 .option pop
