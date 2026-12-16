@@ -133,7 +133,21 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
         let fuse =
             fast && TypeId::of::<S::Resources>() == TypeId::of::<BaseResources<DecreasingNative>>();
         let result = 'run: loop {
-            let opcode = self.get_bytecode_unchecked(self.instruction_pointer);
+            let opcode = if fuse {
+                let mut sequence = Sequence {
+                    stack: &mut self.stack,
+                    resources: &mut self.gas.resources,
+                    code: self.bytecode,
+                    pc: self.instruction_pointer,
+                };
+                let opcode = sequence.run_stack(&mut cycles, |dest| {
+                    self.bytecode_preprocessing.is_valid_jumpdest(dest)
+                });
+                self.instruction_pointer = sequence.pc;
+                opcode
+            } else {
+                self.get_bytecode_unchecked(self.instruction_pointer)
+            };
 
             match crate::opcodes::OpCode::try_from_u8(opcode) {
                 Some(op) => {
@@ -171,22 +185,6 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                         },)+
                     }
                 };
-            }
-            macro_rules! fused {
-                ($method:ident, $slow:expr $(, $arg:expr)?) => {{
-                    let mut sequence = Sequence {
-                        stack: &mut self.stack,
-                        resources: &mut self.gas.resources,
-                        code: self.bytecode,
-                        pc: self.instruction_pointer,
-                    };
-                    if fuse && sequence.$method(&mut cycles $(, $arg)?) {
-                        self.instruction_pointer = sequence.pc;
-                        Ok(())
-                    } else {
-                        $slow
-                    }
-                }};
             }
             let result = match self.gas.spend_gas_and_native(0, STEP_NATIVE_COST) {
                 Err(reason) => Err(reason),
@@ -233,7 +231,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                     opcodes::CALLDATALOAD => self.calldataload(system),
                     opcodes::CALLDATASIZE => self.calldatasize(),
                     opcodes::CALLDATACOPY => self.calldatacopy(system),
-                    opcodes::POP => fused!(try_pop_pair, self.pop()),
+                    opcodes::POP => self.pop(),
                     opcodes::MLOAD => self.mload(system),
                     opcodes::MSTORE => self.mstore(system),
                     opcodes::MSTORE8 => self.mstore8(system),
@@ -243,8 +241,8 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                     opcodes::MSIZE => self.msize(),
                     opcodes::JUMPDEST => self.jumpdest(),
                     opcodes::PUSH0 => self.push0(),
-                    opcodes::PUSH1 => fused!(try_push_mask, self.push1()),
-                    opcodes::PUSH2 => fused!(try_push_jump, self.push2(), |dest| self.bytecode_preprocessing.is_valid_jumpdest(dest)),
+                    opcodes::PUSH1 => self.push1(),
+                    opcodes::PUSH2 => self.push2(),
                     opcodes::PUSH3 => self.push_small::<3>(),
                     opcodes::PUSH4 => self.push_small::<4>(),
                     opcodes::PUSH5 => self.push_small::<5>(),
@@ -601,6 +599,123 @@ struct Sequence<'a, A: Allocator, R: zk_ee::system::Resources> {
 }
 
 impl<A: Allocator, R: zk_ee::system::Resources> Sequence<'_, A, R> {
+    // Keep the cursor local while operating only on the operand stack.
+    // On a miss leave its first opcode and both balances untouched.
+    #[inline(always)]
+    fn run_stack(&mut self, cycles: &mut i32, valid: impl Fn(usize) -> bool) -> u8 {
+        use native_resource_constants::*;
+        use zk_ee::system::evm::EvmStackInterface;
+        loop {
+            let op = self.code.get(self.pc).copied().unwrap_or(opcodes::STOP);
+            let depth = self.stack.len();
+            self.pc += 1;
+            macro_rules! pay {
+                ($gas:expr, $cost:expr) => {
+                    if !try_charge_sequence(self.resources, $gas, STEP_NATIVE_COST + $cost) {
+                        self.pc -= 1;
+                        return op;
+                    }
+                };
+            }
+            match op {
+                opcodes::DUP1..=opcodes::DUP16
+                    if depth < STACK_SIZE && depth > usize::from(op - opcodes::DUP1) =>
+                {
+                    pay!(gas_constants::VERYLOW, DUP_NATIVE_COST);
+                    self.stack.dup(usize::from(op - opcodes::DUP1) + 1).unwrap();
+                }
+                opcodes::SWAP1..=opcodes::SWAP16
+                    if depth > usize::from(op - opcodes::SWAP1) + 1 =>
+                {
+                    pay!(gas_constants::VERYLOW, SWAP_NATIVE_COST);
+                    self.stack
+                        .swap(usize::from(op - opcodes::SWAP1) + 1)
+                        .unwrap();
+                }
+                opcodes::PUSH0 if depth < STACK_SIZE => {
+                    pay!(gas_constants::BASE, PUSH0_NATIVE_COST);
+                    self.stack.push_zero().unwrap();
+                }
+                opcodes::PUSH1 if depth < STACK_SIZE && self.pc < self.code.len() => {
+                    if !self.try_push_immediate(cycles) {
+                        pay!(gas_constants::VERYLOW, PUSH_NATIVE_COSTS[1]);
+                        self.stack.push_u64(u64::from(self.code[self.pc])).unwrap();
+                        self.pc += 1;
+                    }
+                }
+                opcodes::PUSH2 if depth < STACK_SIZE && self.pc + 1 < self.code.len() => {
+                    if !self.try_push_jump(cycles, &valid) {
+                        pay!(gas_constants::VERYLOW, PUSH_NATIVE_COSTS[2]);
+                        let x = u16::from_be_bytes([self.code[self.pc], self.code[self.pc + 1]]);
+                        self.stack.push_u64(u64::from(x)).unwrap();
+                        self.pc += 2;
+                    }
+                }
+                opcodes::JUMPDEST => {
+                    pay!(gas_constants::JUMPDEST, JUMPDEST_NATIVE_COST);
+                }
+                opcodes::POP if depth > 0 => {
+                    if !self.try_pop_pair(cycles) {
+                        pay!(gas_constants::BASE, POP_NATIVE_COST);
+                        self.stack.pop_and_ignore().unwrap();
+                    }
+                }
+                opcodes::EQ | opcodes::LT | opcodes::GT if depth >= 2 => {
+                    let cost = match op {
+                        opcodes::EQ => EQ_NATIVE_COST,
+                        opcodes::LT => LT_NATIVE_COST,
+                        _ => GT_NATIVE_COST,
+                    };
+                    pay!(gas_constants::VERYLOW, cost);
+                    let (a, b) = self.stack.pop_1_and_peek_mut().unwrap();
+                    let test = match op {
+                        opcodes::EQ => a == b,
+                        opcodes::LT => a < b,
+                        _ => a > b,
+                    };
+                    *b = U256::from(u64::from(test));
+                }
+                opcodes::JUMP if depth > 0 => {
+                    let Some(dest) = self.stack.peek_n(0).unwrap().try_to_usize() else {
+                        self.pc -= 1;
+                        return op;
+                    };
+                    if !valid(dest) || self.code.get(dest) != Some(&opcodes::JUMPDEST) {
+                        self.pc -= 1;
+                        return op;
+                    }
+                    pay!(
+                        gas_constants::MID + gas_constants::JUMPDEST,
+                        JUMP_NATIVE_COST + STEP_NATIVE_COST + JUMPDEST_NATIVE_COST
+                    );
+                    self.stack.pop_and_ignore().unwrap();
+                    self.pc = dest + 1;
+                    *cycles += 1;
+                }
+                opcodes::ADD if depth >= 2 => {
+                    pay!(gas_constants::VERYLOW, ADD_NATIVE_COST);
+                    let (a, b) = self.stack.pop_1_and_peek_mut().unwrap();
+                    *b += a;
+                }
+                opcodes::AND if depth >= 2 => {
+                    pay!(gas_constants::VERYLOW, AND_NATIVE_COST);
+                    let (a, b) = self.stack.pop_1_and_peek_mut().unwrap();
+                    *b &= a;
+                }
+                opcodes::ISZERO if depth > 0 => {
+                    pay!(gas_constants::VERYLOW, ISZERO_NATIVE_COST);
+                    let top = self.stack.top_mut().unwrap();
+                    *top = U256::from(u64::from(top.is_zero()));
+                }
+                _ => {
+                    self.pc -= 1;
+                    return op;
+                }
+            }
+            *cycles += 1;
+        }
+    }
+
     #[inline(always)]
     fn try_pop_pair(&mut self, cycles: &mut i32) -> bool {
         use native_resource_constants::POP_NATIVE_COST;
@@ -610,7 +725,7 @@ impl<A: Allocator, R: zk_ee::system::Resources> Sequence<'_, A, R> {
             || !try_charge_sequence(
                 self.resources,
                 2 * gas_constants::BASE,
-                STEP_NATIVE_COST + 2 * POP_NATIVE_COST,
+                2 * STEP_NATIVE_COST + 2 * POP_NATIVE_COST,
             )
         {
             return false;
@@ -646,7 +761,8 @@ impl<A: Allocator, R: zk_ee::system::Resources> Sequence<'_, A, R> {
             return false;
         }
         let gas = gas_constants::VERYLOW + gas + if taken { gas_constants::JUMPDEST } else { 0 };
-        let native = PUSH_NATIVE_COSTS[2]
+        let native = STEP_NATIVE_COST
+            + PUSH_NATIVE_COSTS[2]
             + STEP_NATIVE_COST
             + native
             + if taken {
@@ -666,14 +782,77 @@ impl<A: Allocator, R: zk_ee::system::Resources> Sequence<'_, A, R> {
     }
 
     #[inline(always)]
+    fn try_push_immediate(&mut self, cycles: &mut i32) -> bool {
+        use native_resource_constants::*;
+        use zk_ee::system::evm::EvmStackInterface;
+        let Some(&[imm, op]) = self.code.get(self.pc..).and_then(|b| b.first_chunk::<2>()) else {
+            return false;
+        };
+        let depth = self.stack.len();
+        if depth == STACK_SIZE {
+            return false;
+        }
+        let cost = match op {
+            opcodes::ADD => ADD_NATIVE_COST,
+            opcodes::SHL => SHL_NATIVE_COST,
+            opcodes::SHR => SHR_NATIVE_COST,
+            opcodes::DUP2..=opcodes::DUP16 if self.code.get(self.pc + 2) == Some(&opcodes::ADD) => {
+                // The new immediate occupies DUP1. DUP2 reads the old top.
+                let Ok(source) = self.stack.peek_n(usize::from(op - opcodes::DUP2)) else {
+                    return false;
+                };
+                if depth > STACK_SIZE - 2
+                    || !try_charge_sequence(
+                        self.resources,
+                        3 * gas_constants::VERYLOW,
+                        PUSH_NATIVE_COSTS[1]
+                            + DUP_NATIVE_COST
+                            + ADD_NATIVE_COST
+                            + 3 * STEP_NATIVE_COST,
+                    )
+                {
+                    return false;
+                }
+                let mut value = source.clone();
+                value += &U256::from(u64::from(imm));
+                self.stack.push(&value).expect("two slots available");
+                self.pc += 3;
+                *cycles += 2;
+                return true;
+            }
+            opcodes::PUSH1 => return self.try_push_mask(cycles),
+            _ => return false,
+        };
+        if depth == 0
+            || !try_charge_sequence(
+                self.resources,
+                2 * gas_constants::VERYLOW,
+                PUSH_NATIVE_COSTS[1] + 2 * STEP_NATIVE_COST + cost,
+            )
+        {
+            return false;
+        }
+        let top = self.stack.top_mut().expect("operand present");
+        match op {
+            opcodes::ADD => *top += &U256::from(u64::from(imm)),
+            opcodes::SHL => *top <<= u32::from(imm),
+            opcodes::SHR => *top >>= u32::from(imm),
+            _ => unreachable!(),
+        }
+        self.pc += 2;
+        *cycles += 1;
+        true
+    }
+
+    #[inline(always)]
     fn try_push_mask(&mut self, cycles: &mut i32) -> bool {
         use native_resource_constants::{PUSH_NATIVE_COSTS, SHL_NATIVE_COST, SUB_NATIVE_COST};
         use zk_ee::system::evm::EvmStackInterface;
         const GAS: u64 = 5 * gas_constants::VERYLOW;
-        // The first step has already been paid. Reserve all three transient
-        // slots and both budgets before skipping any intermediate state.
+        // Reserve all three transient slots and both budgets
+        // before skipping any intermediate state.
         const NATIVE: u64 =
-            4 * STEP_NATIVE_COST + 3 * PUSH_NATIVE_COSTS[1] + SHL_NATIVE_COST + SUB_NATIVE_COST;
+            5 * STEP_NATIVE_COST + 3 * PUSH_NATIVE_COSTS[1] + SHL_NATIVE_COST + SUB_NATIVE_COST;
         let Some(width) = mask_width(self.code, self.pc) else {
             return false;
         };
@@ -733,6 +912,143 @@ mod tests {
     use opcodes::{PUSH1, SHL, SUB};
 
     #[test]
+    fn immediate_arithmetic_checks_transient_stack_and_resource_limits() {
+        use native_resource_constants::*;
+        use std::alloc::Global;
+        use zk_ee::reference_implementations::{BaseResources, DecreasingNative};
+        use zk_ee::system::{evm::EvmStackInterface, Computational, Resources};
+        type R = BaseResources<DecreasingNative>;
+        let fee = |gas, native| {
+            R::from_ergs_and_native(
+                Ergs(gas * ERGS_PER_GAS),
+                DecreasingNative::from_computational(native),
+            )
+        };
+        let value = U256::from_limbs([u64::MAX; 4]);
+        for op in [
+            opcodes::ADD,
+            opcodes::SHL,
+            opcodes::SHR,
+            opcodes::DUP2,
+            opcodes::DUP16,
+        ] {
+            let code = [1, op, opcodes::ADD];
+            let dup = op >= opcodes::DUP2;
+            let steps = if dup { 3u64 } else { 2u64 };
+            let gas = steps * gas_constants::VERYLOW;
+            let native = steps * STEP_NATIVE_COST
+                + PUSH_NATIVE_COSTS[1]
+                + match op {
+                    opcodes::ADD => ADD_NATIVE_COST,
+                    opcodes::SHL => SHL_NATIVE_COST,
+                    opcodes::SHR => SHR_NATIVE_COST,
+                    _ => DUP_NATIVE_COST + ADD_NATIVE_COST,
+                };
+            let need = if dup {
+                usize::from(op - opcodes::DUP2) + 1
+            } else {
+                1
+            };
+            for (depth, g, n, success) in [
+                (need - 1, gas, native, false),
+                (STACK_SIZE - usize::from(dup), gas, native, false),
+                (need, gas - 1, native, false),
+                (need, gas, native - 1, false),
+                (need, gas, native, true),
+            ] {
+                let mut stack = EvmStack::new_in(Global);
+                for i in 0..depth {
+                    if i == 0 {
+                        stack.push(&value).unwrap();
+                    } else {
+                        stack.push_zero().unwrap();
+                    }
+                }
+                let mut resources = fee(g, n);
+                let mut seq = Sequence {
+                    stack: &mut stack,
+                    resources: &mut resources,
+                    code: &code,
+                    pc: 0,
+                };
+                let mut cycles = 0;
+                assert_eq!(seq.try_push_immediate(&mut cycles), success);
+                if success {
+                    assert_eq!(*seq.resources, fee(0, 0));
+                    assert_eq!(
+                        (seq.pc, cycles, seq.stack.len()),
+                        (steps as usize, steps as i32 - 1, depth + usize::from(dup))
+                    );
+                    let mut expected = value.clone();
+                    match op {
+                        opcodes::SHL => expected <<= 1u32,
+                        opcodes::SHR => expected >>= 1u32,
+                        _ => expected = U256::zero(),
+                    }
+                    assert_eq!(*seq.stack.peek_n(0).unwrap(), expected);
+                } else {
+                    assert_eq!(*seq.resources, fee(g, n));
+                    assert_eq!((seq.pc, cycles, seq.stack.len()), (0, 0, depth));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stack_loop_stops_before_a_failing_step_or_invalid_landing() {
+        use native_resource_constants::*;
+        use std::alloc::Global;
+        use zk_ee::reference_implementations::{BaseResources, DecreasingNative};
+        use zk_ee::system::{evm::EvmStackInterface, Computational, Resources};
+        type R = BaseResources<DecreasingNative>;
+        let code = [
+            opcodes::DUP1,
+            opcodes::JUMP,
+            opcodes::JUMPDEST,
+            opcodes::STOP,
+        ];
+        let gas = gas_constants::VERYLOW + gas_constants::MID + gas_constants::JUMPDEST;
+        let native =
+            3 * STEP_NATIVE_COST + DUP_NATIVE_COST + JUMP_NATIVE_COST + JUMPDEST_NATIVE_COST;
+        for (valid, g, n, taken) in [
+            (false, gas, native, false),
+            (true, gas - 1, native, false),
+            (true, gas, native - 1, false),
+            (true, gas, native, true),
+        ] {
+            let mut resources = R::from_ergs_and_native(
+                Ergs(g * ERGS_PER_GAS),
+                DecreasingNative::from_computational(n),
+            );
+            let mut stack = EvmStack::new_in(Global);
+            stack.push_u64(2).unwrap();
+            let mut seq = Sequence {
+                stack: &mut stack,
+                resources: &mut resources,
+                code: &code,
+                pc: 0,
+            };
+            let mut cycles = 0;
+            seq.run_stack(&mut cycles, |dest| valid && dest == 2);
+            if taken {
+                assert_eq!((seq.pc, cycles, seq.stack.len()), (3, 3, 1));
+                assert_eq!(*seq.resources, R::empty());
+            } else {
+                assert_eq!((seq.pc, cycles, seq.stack.len()), (1, 1, 2));
+                assert_eq!(
+                    *seq.resources,
+                    R::from_ergs_and_native(
+                        Ergs((g - gas_constants::VERYLOW) * ERGS_PER_GAS),
+                        DecreasingNative::from_computational(
+                            n - STEP_NATIVE_COST - DUP_NATIVE_COST
+                        )
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
     fn guarded_sequences_preserve_both_budgets_and_stack_on_fallback() {
         use native_resource_constants::*;
         use std::alloc::Global;
@@ -752,19 +1068,19 @@ mod tests {
             (
                 &mask[..],
                 15u64,
-                3 * PUSH_NATIVE_COSTS[1] + 4 * STEP_NATIVE_COST + SHL_NATIVE_COST + SUB_NATIVE_COST,
+                3 * PUSH_NATIVE_COSTS[1] + 5 * STEP_NATIVE_COST + SHL_NATIVE_COST + SUB_NATIVE_COST,
                 STACK_SIZE - 3,
             ),
             (
                 &jump[..],
                 14,
                 PUSH_NATIVE_COSTS[2]
-                    + 2 * STEP_NATIVE_COST
+                    + 3 * STEP_NATIVE_COST
                     + JUMPI_NATIVE_COST
                     + JUMPDEST_NATIVE_COST,
                 1,
             ),
-            (&pop[..], 4, 2 * POP_NATIVE_COST + STEP_NATIVE_COST, 2),
+            (&pop[..], 4, 2 * POP_NATIVE_COST + 2 * STEP_NATIVE_COST, 2),
         ] {
             let invalid_depth = match code.len() {
                 1 => 1,
