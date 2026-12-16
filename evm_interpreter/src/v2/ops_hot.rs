@@ -629,9 +629,30 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         if FUSE_JUMPS && S::CODE_IS_PADDED {
             // SAFETY: the two immediate bytes and successor are covered by
             // CODE_PADDING_BYTES even at the last opcode. Padding is STOP.
-            let [hi, lo, jump] = unsafe { self.ip.cast::<[u8; 3]>().read() };
-            if matches!(jump, opcodes::JUMP | opcodes::JUMPI) {
-                return self.push_jump(cold, u16::from_be_bytes([hi, lo]), jump, None);
+            let [hi, lo, next] = unsafe { self.ip.cast::<[u8; 3]>().read() };
+            if next == opcodes::MUL {
+                use core::any::TypeId;
+                use zk_ee::reference_implementations::GasOnlyResources;
+                const GAS: u64 = gas_constants::VERYLOW + gas_constants::LOW;
+                if TypeId::of::<S::Resources>() == TypeId::of::<GasOnlyResources>()
+                    && self.stack.depth.wrapping_sub(1) < crate::STACK_SIZE - 1
+                    && self.gas_left() >= GAS
+                {
+                    super::hot::spend_gas(&mut self.resources, GAS)?;
+                    self.ip = self.ip.wrapping_add(3);
+                    let factor = u128::from(u16::from_be_bytes([hi, lo]));
+                    // Each carry is at most 16 bits. Discard the last one modulo 2^256.
+                    let mut carry = 0;
+                    for limb in self.stack.top_mut()?.as_limbs_mut() {
+                        let product = u128::from(*limb) * factor + carry;
+                        *limb = product as u64;
+                        carry = product >> 64;
+                    }
+                    return Ok(());
+                }
+            }
+            if matches!(next, opcodes::JUMP | opcodes::JUMPI) {
+                return self.push_jump(cold, u16::from_be_bytes([hi, lo]), next, None);
             }
         }
         self.push_small::<2>()
