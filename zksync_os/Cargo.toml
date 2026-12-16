@@ -13,10 +13,10 @@ categories = ["cryptography"]
 
 [dependencies]
 proof_running_system = { path = "../proof_running_system", default-features = false }
-crypto = { git = "https://github.com/matter-labs/airbender-platform", rev = "8de30c3aa5456852eb3a37cb928da12907337144", package = "airbender-crypto", default-features = false, optional = true }
+crypto = { git = "https://github.com/matter-labs/airbender-platform", rev = "390227f2b6785e59b617d9c15619d472abf10b9a", package = "airbender-crypto", default-features = false, optional = true }
 
 [target.'cfg(target_arch = "riscv32")'.dependencies]
-airbender = { package = "airbender-sdk", git = "https://github.com/matter-labs/airbender-platform", rev = "8de30c3aa5456852eb3a37cb928da12907337144", default-features = false, features = ["allocator-custom"] }
+airbender = { package = "airbender-sdk", git = "https://github.com/matter-labs/airbender-platform", rev = "390227f2b6785e59b617d9c15619d472abf10b9a", default-features = false, features = ["allocator-custom"] }
 
 [profile.dev]
 opt-level = 0
