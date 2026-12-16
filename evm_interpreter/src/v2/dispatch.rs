@@ -148,7 +148,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                 opcodes::PUSH29 => arm!(hot.push_wide::<29>()),
                 opcodes::PUSH30 => arm!(hot.push_wide::<30>()),
                 opcodes::PUSH31 => arm!(hot.push_wide::<31>()),
-                opcodes::PUSH32 => arm!(hot.push32()),
+                opcodes::PUSH32 => arm!(hot.push32(cold)),
                 opcodes::DUP1 => arm!(hot.selector_jump(cold)),
                 opcodes::DUP2 => arm!(hot.dup_op::<2>()),
                 opcodes::DUP3 => arm!(hot.dup_op::<3>()),

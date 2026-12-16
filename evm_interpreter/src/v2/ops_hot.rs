@@ -188,7 +188,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
     /// Multiply a PUSH32 constant by a duplicated operand, optionally adding
     /// the product into the original top. Leave exceptional prefixes to dispatch.
     #[inline(always)]
-    pub fn push32(&mut self) -> InstructionResult {
+    pub fn push32(&mut self, cold: &ColdFrameParts<'_, S>) -> InstructionResult {
         use core::any::TypeId;
         use zk_ee::reference_implementations::GasOnlyResources;
         if FUSE_JUMPS && S::CODE_IS_PADDED
@@ -208,7 +208,11 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
                 {
                     super::hot::spend_gas(&mut self.resources, gas)?;
                     self.ip = self.ip.wrapping_add(34 + usize::from(add));
-                    let mut product = U256::from_be_bytes(immediate);
+                    let pc = immediate.as_ptr().addr() - cold.bytecode.as_ptr().addr() - 1;
+                    let mut product = match crate::products::lookup(cold.products, pc) {
+                        Some((_, factor)) => factor,
+                        None => U256::from_be_bytes(immediate),
+                    };
                     // SAFETY: the checked depth selects an initialized word. Read it
                     // before overwriting the top, which is also the source for DUP2.
                     product.wrapping_mul_assign(unsafe { &*self.stack.sp.sub(depth) });
@@ -221,24 +225,32 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
                     if self.stack.depth <= crate::STACK_SIZE - 3 {
                         const COST: u64 = 3 * gas_constants::VERYLOW + gas_constants::LOW;
                         while self.gas_left() >= COST {
-                            // SAFETY: the previous MUL or ADD is nonzero and hence
-                            // inside the code. The next 36 bytes fit with padding.
-                            let [push, bytes @ .., dup, mul, add] =
-                                unsafe { &*self.ip.cast::<[u8; 36]>() };
-                            if *push != opcodes::PUSH32
-                                || *mul != opcodes::MUL
-                                || *add != opcodes::ADD
-                                || !(opcodes::DUP3..=opcodes::DUP16).contains(dup)
-                            {
-                                break;
-                            }
-                            let depth = usize::from(*dup - opcodes::DUP2);
-                            if depth > self.stack.depth {
+                            let (depth, mut term) = if cold.products.is_empty() {
+                                // SAFETY: the previous MUL or ADD is nonzero and hence
+                                // inside the code. The next 36 bytes fit with padding.
+                                let [push, bytes @ .., dup, mul, add] =
+                                    unsafe { &*self.ip.cast::<[u8; 36]>() };
+                                if *push != opcodes::PUSH32
+                                    || *mul != opcodes::MUL
+                                    || *add != opcodes::ADD
+                                    || !(opcodes::DUP3..=opcodes::DUP16).contains(dup)
+                                {
+                                    break;
+                                }
+                                let depth = usize::from(*dup - opcodes::DUP2);
+                                (depth, U256::from_be_bytes(bytes))
+                            } else {
+                                let pc = self.ip.addr() - cold.bytecode.as_ptr().addr();
+                                let Some(term) = crate::products::lookup(cold.products, pc) else {
+                                    break;
+                                };
+                                term
+                            };
+                            if depth == 0 || depth > self.stack.depth {
                                 break;
                             }
                             super::hot::spend_gas(&mut self.resources, COST)?;
                             self.ip = self.ip.wrapping_add(36);
-                            let mut term = U256::from_be_bytes(bytes);
                             // SAFETY: discount the pending push and the
                             // immediate. Depth is in 1..=self.stack.depth.
                             term.wrapping_mul_assign(unsafe {

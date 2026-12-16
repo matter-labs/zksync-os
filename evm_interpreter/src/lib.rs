@@ -46,6 +46,7 @@ use zk_ee::system::evm::EvmError;
 
 mod ee_trait_impl;
 pub mod errors;
+pub mod products;
 mod evm_stack;
 pub mod gas;
 pub mod gas_constants;

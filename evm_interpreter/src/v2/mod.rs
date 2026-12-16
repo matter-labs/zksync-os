@@ -89,6 +89,7 @@ pub struct ColdFrameParts<'a, S: EthereumLikeTypes> {
     /// The words of the jumpdest bitmap in `bytecode_preprocessing`, so a jump reads the bitmap
     /// without going through the borrowed/owned distinction
     jumpdest_words: *const usize,
+    products: &'a [[usize; 5]],
     /// Call value
     pub call_value: U256,
     /// Is interpreter call static.
@@ -175,6 +176,7 @@ impl<'a, S: EthereumLikeTypes> ColdFrameParts<'a, S> {
         code: &'a [u8],
         preprocessing: BytecodePreprocessingData<'a, S::Allocator>,
     ) {
+        self.products = &[];
         self.bytecode = code;
         self.bytecode_preprocessing = preprocessing;
         self.jumpdest_words = self.bytecode_preprocessing.bitmap_words().as_ptr();

@@ -61,6 +61,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
             bytecode: &[],
             bytecode_preprocessing: BytecodePreprocessingData::empty(),
             jumpdest_words: core::ptr::null(),
+            products: &[],
             call_value: U256::zero(),
             is_constructor: false,
             gas_paid_for_heap_growth: 0,
@@ -381,6 +382,13 @@ impl<'ee, S: EthereumLikeTypes> ExecutionEnvironment<'ee, S, EvmErrors> for Inte
                         artifacts_len as usize,
                     )?;
                     self.cold.set_code(code, preprocessing);
+                    #[cfg(all(proving_target, target_arch = "riscv64"))]
+                    {
+                        // Only the local code cache produces this version. Never
+                        // read a table from deployed or serialized artifacts.
+                        self.cold.products =
+                            crate::products::table(bytecode, code.len(), artifacts_len as usize);
+                    }
                 }
                 _ => return Err(internal_error!("Unknown code version").into()),
             }
@@ -727,10 +735,22 @@ mod tests {
         gas: u64,
         execute: impl FnOnce(&mut Hot<'_, Types>, &ColdFrameParts<'_, Types>),
     ) -> (usize, u64, Vec<Word>) {
+        run_with_products(code, pc, stack, gas, &[], execute)
+    }
+
+    fn run_with_products(
+        code: &[u8],
+        pc: usize,
+        stack: &[Word],
+        gas: u64,
+        products: &[[usize; 5]],
+        execute: impl FnOnce(&mut Hot<'_, Types>, &ColdFrameParts<'_, Types>),
+    ) -> (usize, u64, Vec<Word>) {
         let mut frame = Interpreter::<Types>::with_stack(EvmStack::new_in(Global));
         let mut artifacts = BytecodePreprocessingData::create_artifacts_inner(Global, code);
         let padded = artifacts.take_padded_copy(Global, code);
         frame.cold.set_code(padded, artifacts);
+        frame.cold.products = products;
         frame.hot.instruction_pointer = pc;
         frame.hot.resources = GasOnlyResources::from_legacy_gas(gas).unwrap();
         for word in stack {
@@ -756,7 +776,7 @@ mod tests {
         match hot.fetch_and_advance() {
             PUSH1 => hot.push1(),
             PUSH2 => hot.push2(cold),
-            PUSH32 => hot.push32(),
+            PUSH32 => hot.push32(cold),
             op => panic!("unexpected opcode {op}"),
         }
         .unwrap();
@@ -830,7 +850,40 @@ mod tests {
                     end += 36;
                 }
                 expected.push(sum);
-                assert_eq!(run(&code, 0, &stack, gas, push), (end, gas - spent, expected));
+                assert_eq!(
+                    run(&code, 0, &stack, gas, push),
+                    (end, gas - spent, expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn cached_products_match_padded_code_at_every_gas_boundary() {
+        use crate::products;
+        let stack = [Word::MAX, Word::from(2), Word::from(7)];
+        for pc in 0..32 {
+            let mut code = vec![STOP; pc];
+            for (index, dup) in [DUP2, DUP3, DUP5, DUP2].into_iter().enumerate() {
+                code.push(PUSH32);
+                code.extend([JUMPDEST + index as u8; 32]);
+                code.extend([dup, MUL]);
+                if index > 0 {
+                    code.push(ADD);
+                }
+            }
+            // A nonzero byte inside the following PUSH is not a chain link.
+            code.extend([PUSH32, PUSH32, DUP3, MUL, ADD]);
+            let mut words = vec![0; products::words(code.len())];
+            products::decode(&code, &mut words);
+            let table = words.as_chunks::<5>().0;
+            assert_eq!(products::lookup(table, pc + 35).unwrap().0, 1);
+            assert!(products::lookup(table, pc + 36).is_none());
+            for gas in 3..=53 {
+                let plain = run(&code, pc, &stack, gas, push);
+                let cached = run_with_products(&code, pc, &stack, gas, table, push);
+                assert_eq!(cached, plain);
             }
         }
     }
