@@ -125,6 +125,36 @@ pub fn ecrecover_inner<O: IOOracle>(
         &bits2field::<crypto::k256::Secp256k1>(digest).map_err(|_| ())?,
     );
 
+    #[cfg(all(feature = "rv64-recovery-witness", target_arch = "riscv64"))]
+    let mut oracle = oracle;
+    #[cfg(all(feature = "rv64-recovery-witness", target_arch = "riscv64"))]
+    if let Some(oracle) = oracle.as_deref_mut() {
+        if !recovery_id.is_x_reduced() {
+            let mut request = [0u64; 13];
+            for (dst, src) in request[..12].chunks_exact_mut(4).zip([digest, r, s]) {
+                for (word, bytes) in dst.iter_mut().zip(src.as_chunks::<8>().0) {
+                    *word = u64::from_le_bytes(*bytes);
+                }
+            }
+            request[12] = u64::from(rec_id);
+            let words = oracle
+                .raw_query(zk_ee::oracle::query_ids::RECOVERY_WITNESS_QUERY_ID, &request)
+                .expect("recovery witness framing");
+            // Empty requests ordinary recovery. A malformed witness must
+            // abort proving, never turn a valid signature into a failure.
+            if words.len() != 0 {
+                let key = crypto::secp256k1::witness::verify(
+                    &message,
+                    &signature,
+                    recovery_id,
+                    words.map(|w| w as u64),
+                )
+                .expect("invalid recovery witness");
+                return Ok(key);
+            }
+        }
+    }
+
     let res = match oracle {
         Some(oracle) => crypto::secp256k1::recover_with_hooks(
             &message,

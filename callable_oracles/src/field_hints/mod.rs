@@ -4,6 +4,11 @@
 //! - [`FieldOpsQuery`]: Reads operands from simulated RISC-V memory.
 //! - [`NativeFieldOpsQuery`]: Reads operands directly from native memory (for host execution).
 
+#[cfg(all(feature = "rv64-recovery-witness", feature = "evaluate"))]
+mod recovery;
+#[cfg(all(feature = "rv64-recovery-witness", feature = "evaluate"))]
+pub use recovery::recovery_rv64_advice;
+
 use basic_system::system_functions::field_ops::{FieldHintOp, FieldOpsHint};
 use basic_system::system_functions::field_ops::{FieldOpsHint64, FIELD_OPS_ADVISE_QUERY_ID};
 use oracle_provider::OracleQueryProcessor;

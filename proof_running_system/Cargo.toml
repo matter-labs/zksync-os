@@ -29,6 +29,7 @@ hex = { workspace = true }
 fastrand = "2.0.2"
 
 [features]
+rv64-recovery-witness = ["basic_system/rv64-recovery-witness"]
 testing = ["zk_ee/testing", "evm_interpreter/testing", "basic_system/testing", "basic_bootloader/testing"]
 default = ["testing"]
 proving = ["crypto/proving", "basic_system/proving", "delegation"]

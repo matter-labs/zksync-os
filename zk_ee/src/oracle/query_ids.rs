@@ -40,6 +40,9 @@ pub const STATE_AND_MERKLE_PATHS_SUBSPACE_MASK: u32 = BASIC_SUBSPACE_MASK | 0x00
 /// Computational advice queries (e.g. division/modexp advice)
 pub const ADVICE_SUBSPACE_MASK: u32 = BASIC_SUBSPACE_MASK | 0x00_05_00_00; // 0x40050000
 
+/// RV64 recovery packet for the digest, r, s and recovery ID.
+pub const RECOVERY_WITNESS_QUERY_ID: u32 = ADVICE_SUBSPACE_MASK | 0x12;
+
 // ========== Advice Subspace Queries ==========
 
 /// Query to get division hint (quotient, remainder) for U256 values.

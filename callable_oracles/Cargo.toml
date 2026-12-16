@@ -20,6 +20,7 @@ basic_bootloader = { path = "../basic_bootloader", default-features = false }
 c-kzg = "2.1.5"
 
 [features]
+rv64-recovery-witness = ["crypto/secp256k1-recovery-witness"]
 default = ["evaluate"]
 evaluate = []
 testing = []

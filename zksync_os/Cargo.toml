@@ -13,10 +13,10 @@ categories = ["cryptography"]
 
 [dependencies]
 proof_running_system = { path = "../proof_running_system", default-features = false }
-crypto = { git = "https://github.com/matter-labs/airbender-platform", rev = "6086f654dcdad76379726194ed16f870cd9b1ce5", package = "airbender-crypto", default-features = false, optional = true }
+crypto = { git = "https://github.com/matter-labs/airbender-platform", rev = "c0d5071004e2dfbcdcab6f3d0f5e2a2b4103c3ad", package = "airbender-crypto", default-features = false, optional = true }
 
 [target.'cfg(target_arch = "riscv32")'.dependencies]
-airbender = { package = "airbender-sdk", git = "https://github.com/matter-labs/airbender-platform", rev = "6086f654dcdad76379726194ed16f870cd9b1ce5", default-features = false, features = ["allocator-custom"] }
+airbender = { package = "airbender-sdk", git = "https://github.com/matter-labs/airbender-platform", rev = "c0d5071004e2dfbcdcab6f3d0f5e2a2b4103c3ad", default-features = false, features = ["allocator-custom"] }
 
 [profile.dev]
 opt-level = 0
@@ -47,6 +47,7 @@ panic = "abort"
 debug = false
 
 [features]
+rv64-recovery-witness = ["proof_running_system/rv64-recovery-witness"]
 rv64-guest = []
 rv64-blake2s = ["crypto/rv64-blake2s"]
 rv64-packed-advice = []
