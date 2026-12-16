@@ -21,12 +21,6 @@ impl<A: Allocator> EvmStack<A> {
             return crate::opcodes::STOP;
         }
         let base = self.buffer.as_mut_ptr();
-        // Lookahead and stack-space checks form addresses before comparing them.
-        if (code.as_ptr() as usize + code.len()) > usize::MAX - 32
-            || (base as usize + 32 * STACK_SIZE) > usize::MAX - 96
-        {
-            return code[*pc];
-        }
         let mut top = base.wrapping_add(self.len);
         let mut ip = code.as_ptr().wrapping_add(*pc);
         let bitmap = match analysis.jumpdest_bitmap.as_ref() {

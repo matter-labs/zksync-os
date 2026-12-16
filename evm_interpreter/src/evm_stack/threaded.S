@@ -21,6 +21,11 @@
     addi {t}, {bottom}, (32 * \n)
     bltu {top}, {t}, 99f
 .endm
+.macro lookahead tmp,n,miss
+    sub \tmp, {end}, {ip}
+    sltiu \tmp, \tmp, (\n+1)
+    bnez \tmp, \miss
+.endm
 .macro advance bytes=1
     addi {ip}, {ip}, \bytes
     j 31b
@@ -116,13 +121,11 @@ j 32f
 
 37: // PUSH1
     bgeu {top}, {cap}, 99f
-    addi {x}, {ip}, 1
-    bgeu {x}, {end}, 99f
+    lookahead {x}, 1, 99f
     lbu {x}, 1({ip})
     li {t}, 1
     bne {x}, {t}, 57f
-    addi {t}, {ip}, 7
-    bgeu {t}, {end}, 57f
+    lookahead {t}, 7, 57f
     .irp i,2,4
     lbu {t}, \i({ip})
     li {y}, 0x60
@@ -136,8 +139,9 @@ j 32f
     lbu {t}, 7({ip})
     li {y}, 3
     bne {t}, {y}, 57f
-    addi {t}, {top}, 96
-    bltu {cap}, {t}, 99f
+    sub {t}, {cap}, {top}
+    sltiu {t}, {t}, 96
+    bnez {t}, 99f
     // PUSH1 1, PUSH1 1, PUSH1 width, SHL, SUB
     fee 15,430
     lbu {x}, 5({ip})
@@ -160,21 +164,20 @@ j 32f
     addi {top}, {top}, 32
     advance 8
 57:
-    addi {t}, {ip}, 2
-    bgeu {t}, {end}, 69f
+    lookahead {t}, 2, 69f
     lbu {z}, 2({ip})
     li {y}, 1
     beq {y}, {z}, 68f
     addi {y}, {z}, -129
     sltiu {t}, {y}, 15
     beqz {t}, 69f
-    addi {t}, {ip}, 3
-    bgeu {t}, {end}, 69f
+    lookahead {t}, 3, 69f
     lbu {t}, 3({ip})
     li {z}, 1
     bne {t}, {z}, 69f
-    addi {t}, {top}, 64
-    bltu {cap}, {t}, 99f
+    sub {t}, {cap}, {top}
+    sltiu {t}, {t}, 64
+    bnez {t}, 99f
     slli {y}, {y}, 5
     sub {t}, {top}, {bottom}
     bgeu {y}, {t}, 99f
@@ -206,14 +209,12 @@ j 32f
 
 38: // PUSH2
     bgeu {top}, {cap}, 99f
-    addi {x}, {ip}, 2
-    bgeu {x}, {end}, 99f
+    lookahead {x}, 2, 99f
     lbu {x}, 1({ip})
     lbu {y}, 2({ip})
     slli {x}, {x}, 8
     or {x}, {x}, {y}
-    addi {y}, {ip}, 3
-    bgeu {y}, {end}, 53f
+    lookahead {y}, 3, 53f
     lbu {z}, 3({ip})
     li {y}, 0x57
     beq {y}, {z}, 51f
@@ -391,8 +392,7 @@ j 32f
 
 61: // PUSH4
     bgeu {top}, {cap}, 99f
-    addi {t}, {ip}, 4
-    bgeu {t}, {end}, 99f
+    lookahead {t}, 4, 99f
     fee 3,60
     lbu {x}, 1({ip})
     .irp i,2,3,4
@@ -425,8 +425,7 @@ j 32f
 
 64: // PUSH32
     bgeu {top}, {cap}, 99f
-    addi {x}, {ip}, 32
-    bgeu {x}, {end}, 99f
+    lookahead {x}, 32, 99f
     fee 3,290
     addi {x}, {ip}, 1
     addi {top}, {top}, 32
@@ -435,8 +434,7 @@ j 32f
 
 65: // PUSH20
     bgeu {top}, {cap}, 99f
-    addi {x}, {ip}, 20
-    bgeu {x}, {end}, 99f
+    lookahead {x}, 20, 99f
     fee 3,220
     lbu {y}, 1({ip})
     .irp j,2,3,4
@@ -558,6 +556,7 @@ j 32f
 .purgem fee
 .purgem need
 .purgem advance
+.purgem lookahead
 .purgem store_u64
 .purgem landing
 .option pop
