@@ -13,8 +13,13 @@ pub trait NonDeterminismCSRSourceImplementation: 'static + Clone + Copy + core::
     fn csr_write_impl(value: usize);
 }
 
-#[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(all(target_arch = "riscv64", feature = "multiblock-batch")),
+    derive(Clone, Copy, Debug)
+)]
 pub struct CsrBasedIOOracle<I: NonDeterminismCSRSourceImplementation> {
+    #[cfg(all(target_arch = "riscv64", feature = "multiblock-batch"))]
+    verified: Option<&'static mut zk_ee::oracle::verified_code::VerifiedCode>,
     _marker: core::marker::PhantomData<I>,
 }
 
@@ -60,12 +65,27 @@ impl NonDeterminismCSRSourceImplementation for DummyCSRImpl {
 impl<I: NonDeterminismCSRSourceImplementation> CsrBasedIOOracle<I> {
     pub fn init() -> Self {
         Self {
+            #[cfg(all(target_arch = "riscv64", feature = "multiblock-batch"))]
+            verified: None,
             _marker: core::marker::PhantomData,
         }
+    }
+    #[cfg(all(target_arch = "riscv64", feature = "multiblock-batch"))]
+    pub fn with_verified_code(
+        mut self,
+        cache: &'static mut zk_ee::oracle::verified_code::VerifiedCode,
+    ) -> Self {
+        self.verified = Some(cache);
+        self
     }
 }
 
 impl<NDS: NonDeterminismCSRSourceImplementation> IOOracle for CsrBasedIOOracle<NDS> {
+    #[cfg(all(target_arch = "riscv64", feature = "multiblock-batch"))]
+    fn verified_code(&mut self) -> Option<&mut zk_ee::oracle::verified_code::VerifiedCode> {
+        self.verified.as_deref_mut()
+    }
+
     type RawIterator<'a> = CsrBasedIOOracleIterator<NDS>;
 
     fn raw_query<'a, I: UsizeSerializable + UsizeDeserializable>(
@@ -94,7 +114,8 @@ impl<NDS: NonDeterminismCSRSourceImplementation> IOOracle for CsrBasedIOOracle<N
         let response_words = NDS::csr_read_impl();
         let response_words = if NDS::PACKED_RESPONSES {
             u32::try_from(response_words)
-                .map_err(|_| zk_ee::internal_error!("oracle response length exceeds u32"))? as usize
+                .map_err(|_| zk_ee::internal_error!("oracle response length exceeds u32"))?
+                as usize
         } else {
             response_words
         };

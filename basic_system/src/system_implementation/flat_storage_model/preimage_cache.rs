@@ -447,10 +447,12 @@ impl<R: Resources, A: Allocator + Clone> BytecodeAndAccountDataPreimagesStorage<
                     PreimageType::Bytecode => {
                         use crypto::blake2s::Blake2s256;
                         use crypto::MiniDigest;
-                        let recomputed_hash =
-                            Bytes32::from_array(Blake2s256::digest(buffered.as_slice()));
-
-                        if recomputed_hash != *hash {
+                        let bytes = buffered.as_slice();
+                        let valid = match oracle.verified_code() {
+                            Some(cache) => cache.verify(hash, bytes),
+                            None => Bytes32::from_array(Blake2s256::digest(bytes)) == *hash,
+                        };
+                        if !valid {
                             return Err(internal_error!("Bytecode hash mismatch").into());
                         }
                     }

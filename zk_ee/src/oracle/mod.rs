@@ -19,6 +19,7 @@ pub mod basic_queries;
 pub mod query_ids;
 pub mod simple_oracle_query;
 pub mod usize_serialization;
+pub mod verified_code;
 
 use crate::internal_error;
 use crate::oracle::query_ids::NEXT_TX_SIZE_QUERY_ID;
@@ -48,6 +49,10 @@ use core::num::NonZeroU32;
 /// - ZK proof verification (in combination with state and data commitments)
 ///   should ensure data correctness
 pub trait IOOracle: 'static + Sized {
+    fn verified_code(&mut self) -> Option<&mut verified_code::VerifiedCode> {
+        None
+    }
+
     /// Iterator type that oracle returns for raw usize values
     type RawIterator<'a>: ExactSizeIterator<Item = usize>;
 

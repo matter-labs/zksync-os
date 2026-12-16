@@ -148,14 +148,17 @@ unsafe impl GlobalAlloc for OptionalGlobalAllocator {
 ///
 #[inline(never)]
 pub fn run_proving<I: NonDeterminismCSRSourceImplementation, L: Logger + Default>() -> [u32; 8] {
+    run_proving_with_oracle::<I, L>(CsrBasedIOOracle::init())
+}
+
+pub fn run_proving_with_oracle<I: NonDeterminismCSRSourceImplementation, L: Logger + Default>(
+    oracle: CsrBasedIOOracle<I>,
+) -> [u32; 8] {
     logger_log!(L::default(), "Enter proving bootloader");
 
     logger_log!(L::default(), "Allocator init is complete");
 
     u256::init();
-
-    // oracle is just a thin proxy
-    let oracle = CsrBasedIOOracle::<I>::init();
 
     logger_log!(L::default(), "Oracle init is complete");
 

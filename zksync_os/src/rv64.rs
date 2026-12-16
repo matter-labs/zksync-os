@@ -1,7 +1,9 @@
 #![no_std]
 #![no_main]
 mod bp_runtime;
-use proof_running_system::system::bootloader::{init_allocator, run_proving, OptionalGlobalAllocator};
+use proof_running_system::system::bootloader::{
+    init_allocator, run_proving_with_oracle, OptionalGlobalAllocator,
+};
 
 #[global_allocator]
 static GLOBAL_ALLOC: OptionalGlobalAllocator = OptionalGlobalAllocator;
@@ -30,5 +32,14 @@ impl proof_running_system::io_oracle::NonDeterminismCSRSourceImplementation for 
 fn main(heap_start: *mut usize, heap_end: *mut usize) -> [u32; 8] {
     // SAFETY: the linker supplies the guest's exclusive allocator range.
     unsafe { init_allocator(heap_start, heap_end) };
-    run_proving::<Advice, proof_running_system::zk_ee::system::NullLogger>()
+    let oracle = proof_running_system::io_oracle::CsrBasedIOOracle::<Advice>::init();
+    #[cfg(feature = "multiblock-batch")]
+    let oracle = {
+        use proof_running_system::zk_ee::oracle::verified_code::VerifiedCode;
+        static mut CODE: VerifiedCode = VerifiedCode::empty();
+        // SAFETY: single-threaded startup enters main exactly once. Only the
+        // batch oracle owns this reference, and no block can keep a borrow.
+        oracle.with_verified_code(unsafe { &mut *(&raw mut CODE) })
+    };
+    run_proving_with_oracle::<Advice, proof_running_system::zk_ee::system::NullLogger>(oracle)
 }
