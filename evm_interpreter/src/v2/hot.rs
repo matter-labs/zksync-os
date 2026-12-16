@@ -26,23 +26,24 @@ pub(crate) struct StackTop {
 
 impl StackTop {
     #[inline(always)]
-    fn reserve_word(&mut self) {
+    fn move_words<const N: isize>(&mut self) {
         #[cfg(all(proving_target, target_arch = "riscv64"))]
         {
-            const { assert!(core::mem::size_of::<U256>() == 32) }
-            // SAFETY: one free stack word was checked by the caller.
-            // ADDI changes only the next-free pointer.
+            const { assert!(N >= -4 && N <= 1 && core::mem::size_of::<U256>() == 32) }
+            // SAFETY: the caller checked the stack bounds. ADDI moves only
+            // the next-free pointer, keeping it in the same register.
             unsafe {
                 core::arch::asm!(
-                    "addi {sp}, {sp}, 32",
+                    "addi {sp}, {sp}, {offset}",
                     sp = inout(reg) self.sp,
+                    offset = const N * 32,
                     options(nostack, preserves_flags),
                 );
             }
         }
         #[cfg(not(all(proving_target, target_arch = "riscv64")))]
         {
-            self.sp = self.sp.wrapping_add(1);
+            self.sp = self.sp.wrapping_offset(N);
         }
     }
 
@@ -62,7 +63,7 @@ impl StackTop {
         if self.depth >= STACK_SIZE {
             return Err(EvmError::StackOverflow.into());
         }
-        self.reserve_word();
+        self.move_words::<1>();
         self.depth += 1;
         Ok(self.sp.wrapping_sub(1))
     }
@@ -86,7 +87,7 @@ impl StackTop {
     #[inline(always)]
     pub fn pop_and_ignore(&mut self) -> InstructionResult {
         self.require(1)?;
-        self.sp = self.sp.wrapping_sub(1);
+        self.move_words::<{ -1 }>();
         self.depth -= 1;
         Ok(())
     }
@@ -95,7 +96,7 @@ impl StackTop {
     #[inline(always)]
     pub fn pop_1_ptr(&mut self) -> Result<*const U256, ExitCode> {
         self.require(1)?;
-        self.sp = self.sp.wrapping_sub(1);
+        self.move_words::<{ -1 }>();
         self.depth -= 1;
         Ok(self.sp)
     }
@@ -104,7 +105,7 @@ impl StackTop {
     #[inline(always)]
     pub fn pop_2_ptr(&mut self) -> Result<(*const U256, *const U256), ExitCode> {
         self.require(2)?;
-        self.sp = self.sp.wrapping_sub(2);
+        self.move_words::<{ -2 }>();
         self.depth -= 2;
         Ok((self.sp.wrapping_add(1), self.sp))
     }
@@ -112,7 +113,7 @@ impl StackTop {
     #[inline(always)]
     fn pop_3_ptr(&mut self) -> Result<(*const U256, *const U256, *const U256), ExitCode> {
         self.require(3)?;
-        self.sp = self.sp.wrapping_sub(3);
+        self.move_words::<{ -3 }>();
         self.depth -= 3;
         Ok((self.sp.wrapping_add(2), self.sp.wrapping_add(1), self.sp))
     }
@@ -122,7 +123,7 @@ impl StackTop {
         &mut self,
     ) -> Result<(*const U256, *const U256, *const U256, *const U256), ExitCode> {
         self.require(4)?;
-        self.sp = self.sp.wrapping_sub(4);
+        self.move_words::<{ -4 }>();
         self.depth -= 4;
         Ok((
             self.sp.wrapping_add(3),
@@ -143,7 +144,7 @@ impl StackTop {
     #[inline(always)]
     fn pop_1_and_peek_ptr(&mut self) -> Result<(*mut U256, *mut U256), ExitCode> {
         self.require(2)?;
-        self.sp = self.sp.wrapping_sub(1);
+        self.move_words::<{ -1 }>();
         self.depth -= 1;
         Ok((self.sp, self.sp.wrapping_sub(1)))
     }
@@ -152,7 +153,7 @@ impl StackTop {
     #[inline(always)]
     fn pop_2_and_peek_ptr(&mut self) -> Result<(*mut U256, *mut U256, *mut U256), ExitCode> {
         self.require(3)?;
-        self.sp = self.sp.wrapping_sub(2);
+        self.move_words::<{ -2 }>();
         self.depth -= 2;
         Ok((self.sp.wrapping_add(1), self.sp, self.sp.wrapping_sub(1)))
     }
@@ -236,7 +237,7 @@ impl StackTop {
                 EvmError::StackOverflow.into()
             });
         }
-        self.reserve_word();
+        self.move_words::<1>();
         self.depth += 1;
         // SAFETY: the source is an initialized slot, the destination is the slot just
         // reserved; both are in the stack buffer, which is in RAM

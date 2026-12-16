@@ -86,8 +86,8 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         self.stack.push_zero()
     }
 
-    /// Fold (1 << n) - 1 for every one-byte width. All three intermediate
-    /// pushes must fit. Exceptional prefixes execute one instruction at a time.
+    /// Fold mask construction and immediate addition only when every
+    /// intermediate push fits and the entire sequence can be charged.
     #[inline(always)]
     pub fn push1(&mut self) -> InstructionResult {
         use core::any::TypeId;
@@ -120,6 +120,24 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
                     _ => [full, full, full, partial],
                 };
                 return self.stack.push(&U256::from_limbs(limbs));
+            }
+
+            // In PUSH1 k DUPn ADD, k occupies the first slot when DUPn
+            // executes. The source is therefore n - 1 slots below the old sp.
+            if p[2] == opcodes::ADD && (opcodes::DUP2..=opcodes::DUP16).contains(&p[1]) {
+                let depth = usize::from(p[1] - opcodes::DUP1);
+                const COST: u64 = 3 * gas_constants::VERYLOW;
+                if self.stack.depth >= depth
+                    && self.stack.depth <= crate::STACK_SIZE - 2
+                    && self.gas_left() >= COST
+                {
+                    super::hot::spend_gas(&mut self.resources, COST)?;
+                    self.ip = self.ip.wrapping_add(3);
+                    // SAFETY: depth is in 1..=self.stack.depth, within the initialized stack.
+                    let mut sum = unsafe { self.stack.sp.sub(depth).read() };
+                    sum += &U256::from_limbs([u64::from(p[0]), 0, 0, 0]);
+                    return self.stack.push(&sum);
+                }
             }
         }
         self.push_small::<1>()
