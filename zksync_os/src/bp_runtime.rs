@@ -1,0 +1,85 @@
+//! Binbender entry, advice and exit for the isolated RV64 port.
+use core::arch::{asm, global_asm};
+
+// SAFETY: the linker supplies disjoint code, data, stack and heap ranges.
+// Startup runs once, with an aligned stack, and clears BSS before Rust.
+global_asm!(
+    ".section .text.entry,\"ax\"",
+    ".global _start",
+    "_start:",
+    ".option push",
+    ".option norelax",
+    "la sp, __stack_top",
+    "la gp, __global_pointer$",
+    ".option pop",
+    "la t0, __bss_start",
+    "la t1, __bss_end",
+    "2:",
+    "bgeu t0, t1, 3f",
+    "sd zero, 0(t0)",
+    "addi t0, t0, 8",
+    "j 2b",
+    "3:",
+    "call bp_entry",
+);
+
+pub fn read_word() -> u32 {
+    let value: usize;
+    // SAFETY: CSR 0x7c0 with rs1=x0 reads one private advice word.
+    unsafe {
+        asm!("csrrw {value}, 0x7c0, zero", value = out(reg) value,
+             options(nomem, nostack));
+    }
+    u32::try_from(value).expect("advice word exceeds u32")
+}
+
+pub fn write_word(value: u32) {
+    // SAFETY: CSR 0x7c0 with rd=x0 sends a diagnostic/query word to the host.
+    unsafe {
+        asm!("csrrw zero, 0x7c0, {value}", value = in(reg) value as usize,
+             options(nomem, nostack));
+    }
+}
+
+#[no_mangle]
+extern "C" fn bp_entry() -> ! {
+    unsafe extern "C" {
+        static mut __heap_start: usize;
+        static mut __heap_end: usize;
+    }
+    // The linker reserves this heap exclusively for the OS allocator.
+    let output = crate::main(&raw mut __heap_start, &raw mut __heap_end);
+    // SAFETY: output is eight initialized u32s; t0 retains the pointer while
+    // the output registers are loaded. The fixed success PC is outside code.
+    unsafe {
+        asm!(
+            "lwu a0, 0(t0)", "lwu a1, 4(t0)",
+            "lwu a2, 8(t0)", "lwu a3, 12(t0)",
+            "lwu a4, 16(t0)", "lwu a5, 20(t0)",
+            "lwu a6, 24(t0)", "lwu a7, 28(t0)",
+            "li t1, 0x1ffffc", "jr t1",
+            in("t0") output.as_ptr(), options(noreturn)
+        );
+    }
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    struct Diagnostic;
+    impl core::fmt::Write for Diagnostic {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            for byte in text.bytes() {
+                write_word(u32::from(byte));
+            }
+            Ok(())
+        }
+    }
+    use core::fmt::Write;
+    write_word(0xffff_fffe);
+    let _ = write!(Diagnostic, "{info}");
+    // SAFETY: the failure PC is an unmapped instruction, distinct from the
+    // success exit. A failed STF cannot be mistaken for a halted proof.
+    unsafe {
+        asm!("li t0, 0x1ffff8", "jr t0", options(noreturn));
+    }
+}

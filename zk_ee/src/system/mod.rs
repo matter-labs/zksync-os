@@ -455,7 +455,7 @@ define_subsystem!(NextTx,
 /// the global allocator is not present, so any heap allocation (e.g. via `alloc::format!`) would
 /// panic; logging is therefore compiled to a no-op to prevent accidental allocations and ensure
 /// correct behaviour in the proving environment.
-#[cfg(any(not(target_arch = "riscv32"), feature = "global-alloc"))]
+#[cfg(any(not(any(target_arch = "riscv32", target_arch = "riscv64")), feature = "global-alloc"))]
 #[macro_export]
 macro_rules! logger_log {
     ($logger:expr, $($arg:tt)*) => {{
@@ -468,7 +468,7 @@ macro_rules! logger_log {
 // `.to_string()`) are never evaluated in this configuration, so they do not trigger any
 // allocation.  This property only holds for the no-op variant; on other targets or with
 // `global-alloc` the macro is active and format expressions are evaluated normally.
-#[cfg(all(target_arch = "riscv32", not(feature = "global-alloc")))]
+#[cfg(all(any(target_arch = "riscv32", target_arch = "riscv64"), not(feature = "global-alloc")))]
 #[macro_export]
 macro_rules! logger_log {
     ($logger:expr, $($arg:tt)*) => {{

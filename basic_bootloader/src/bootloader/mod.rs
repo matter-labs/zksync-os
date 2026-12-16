@@ -45,7 +45,10 @@ use core::fmt::Write;
 use zk_ee::system::metadata::chain_config::ChainConfig;
 
 pub const MAX_HEAP_BUFFER_SIZE: usize = 1 << 27; // 128 MB
-pub const MAX_RETURN_BUFFER_SIZE: usize = 1 << 28; // 256 MB
+#[cfg(not(target_arch = "riscv64"))]
+pub const MAX_RETURN_BUFFER_SIZE: usize = 1 << 28;
+#[cfg(target_arch = "riscv64")]
+pub const MAX_RETURN_BUFFER_SIZE: usize = 1 << 25;
 
 pub(crate) const EVM_EE_BYTE: u8 = ExecutionEnvironmentType::EVM_EE_BYTE;
 pub const DEBUG_OUTPUT: bool = false;

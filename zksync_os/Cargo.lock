@@ -17,7 +17,7 @@ dependencies = [
 [[package]]
 name = "airbender-codec"
 version = "0.2.4"
-source = "git+https://github.com/matter-labs/airbender-platform?branch=di%2Ffix%2F87680-fri-fix#9e779f815c97366f6b61eaf693f68beca135dc56"
+source = "git+https://github.com/matter-labs/airbender-platform?rev=5a91f041a5a358d7ab5ffe3e75b6b6899c6abd1d#5a91f041a5a358d7ab5ffe3e75b6b6899c6abd1d"
 dependencies = [
  "airbender-core",
  "bincode 2.0.1",
@@ -27,12 +27,12 @@ dependencies = [
 [[package]]
 name = "airbender-core"
 version = "0.2.4"
-source = "git+https://github.com/matter-labs/airbender-platform?branch=di%2Ffix%2F87680-fri-fix#9e779f815c97366f6b61eaf693f68beca135dc56"
+source = "git+https://github.com/matter-labs/airbender-platform?rev=5a91f041a5a358d7ab5ffe3e75b6b6899c6abd1d#5a91f041a5a358d7ab5ffe3e75b6b6899c6abd1d"
 
 [[package]]
 name = "airbender-crypto"
 version = "0.2.4"
-source = "git+https://github.com/matter-labs/airbender-platform?branch=di%2Ffix%2F87680-fri-fix#9e779f815c97366f6b61eaf693f68beca135dc56"
+source = "git+https://github.com/matter-labs/airbender-platform?rev=5a91f041a5a358d7ab5ffe3e75b6b6899c6abd1d#5a91f041a5a358d7ab5ffe3e75b6b6899c6abd1d"
 dependencies = [
  "ark-bls12-381",
  "ark-bn254",
@@ -62,7 +62,7 @@ dependencies = [
 [[package]]
 name = "airbender-guest"
 version = "0.2.4"
-source = "git+https://github.com/matter-labs/airbender-platform?branch=di%2Ffix%2F87680-fri-fix#9e779f815c97366f6b61eaf693f68beca135dc56"
+source = "git+https://github.com/matter-labs/airbender-platform?rev=5a91f041a5a358d7ab5ffe3e75b6b6899c6abd1d#5a91f041a5a358d7ab5ffe3e75b6b6899c6abd1d"
 dependencies = [
  "airbender-codec",
  "airbender-core",
@@ -73,7 +73,7 @@ dependencies = [
 [[package]]
 name = "airbender-macros"
 version = "0.2.4"
-source = "git+https://github.com/matter-labs/airbender-platform?branch=di%2Ffix%2F87680-fri-fix#9e779f815c97366f6b61eaf693f68beca135dc56"
+source = "git+https://github.com/matter-labs/airbender-platform?rev=5a91f041a5a358d7ab5ffe3e75b6b6899c6abd1d#5a91f041a5a358d7ab5ffe3e75b6b6899c6abd1d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -83,7 +83,7 @@ dependencies = [
 [[package]]
 name = "airbender-rt"
 version = "0.2.4"
-source = "git+https://github.com/matter-labs/airbender-platform?branch=di%2Ffix%2F87680-fri-fix#9e779f815c97366f6b61eaf693f68beca135dc56"
+source = "git+https://github.com/matter-labs/airbender-platform?rev=5a91f041a5a358d7ab5ffe3e75b6b6899c6abd1d#5a91f041a5a358d7ab5ffe3e75b6b6899c6abd1d"
 dependencies = [
  "getrandom 0.2.17",
  "riscv_common",
@@ -92,7 +92,7 @@ dependencies = [
 [[package]]
 name = "airbender-sdk"
 version = "0.2.4"
-source = "git+https://github.com/matter-labs/airbender-platform?branch=di%2Ffix%2F87680-fri-fix#9e779f815c97366f6b61eaf693f68beca135dc56"
+source = "git+https://github.com/matter-labs/airbender-platform?rev=5a91f041a5a358d7ab5ffe3e75b6b6899c6abd1d#5a91f041a5a358d7ab5ffe3e75b6b6899c6abd1d"
 dependencies = [
  "airbender-codec",
  "airbender-guest",

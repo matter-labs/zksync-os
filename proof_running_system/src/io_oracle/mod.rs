@@ -26,7 +26,10 @@ impl<I: NonDeterminismCSRSourceImplementation> Iterator for CsrBasedIOOracleIter
             None
         } else {
             self.remaining -= 1;
-            Some(I::csr_read_impl())
+            let low = I::csr_read_impl();
+            #[cfg(target_pointer_width = "64")]
+            let low = low | (I::csr_read_impl() << 32);
+            Some(low)
         }
     }
 }
@@ -62,25 +65,29 @@ impl<NDS: NonDeterminismCSRSourceImplementation> IOOracle for CsrBasedIOOracle<N
         query_type: u32,
         input: &I,
     ) -> Result<Self::RawIterator<'a>, InternalError> {
-        const {
-            assert!(core::mem::size_of::<usize>() == core::mem::size_of::<u32>());
-        }
+        const WORDS_PER_USIZE: usize = size_of::<usize>() / size_of::<u32>();
         NDS::csr_write_impl(query_type as usize);
         let iter_to_write = UsizeSerializable::iter(input);
         // write length
         let iterator_len = iter_to_write.len();
         assert!(iterator_len == <I as UsizeSerializable>::USIZE_LEN);
-        NDS::csr_write_impl(iterator_len);
+        NDS::csr_write_impl(iterator_len * WORDS_PER_USIZE);
         // write content
         let mut remaining_len = iterator_len;
         for value in iter_to_write {
             assert!(remaining_len != 0);
-            NDS::csr_write_impl(value);
+            NDS::csr_write_impl(value & u32::MAX as usize);
+            #[cfg(target_pointer_width = "64")]
+            NDS::csr_write_impl(value >> 32);
             remaining_len -= 1;
         }
         assert!(remaining_len == 0);
         // We can expect that length of the result is returned via read.
-        let remaining_len = NDS::csr_read_impl();
+        let response_words = NDS::csr_read_impl();
+        if response_words % WORDS_PER_USIZE != 0 {
+            return Err(zk_ee::internal_error!("odd RV64 oracle response length"));
+        }
+        let remaining_len = response_words / WORDS_PER_USIZE;
         let it = CsrBasedIOOracleIterator::<NDS> {
             remaining: remaining_len,
             _marker: core::marker::PhantomData,
