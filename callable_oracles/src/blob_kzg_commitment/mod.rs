@@ -9,6 +9,9 @@ use oracle_provider::OracleQueryProcessor;
 use oracle_provider::RamPeek;
 use zk_ee::oracle::usize_serialization::UsizeSerializable;
 
+mod rv64;
+pub use rv64::blob_kzg_rv64_advice;
+
 use crate::read_u8_words;
 
 ///
@@ -106,6 +109,10 @@ impl OracleQueryProcessor for NativeBlobCommitmentAndProofQuery {
 /// For encoding, we chunk `data` by 31 bytes and interpret each chunk as BE blob element.
 ///
 pub fn blob_kzg_commitment_and_proof(data: &[u8]) -> KZGCommitmentAndProof {
+    blob_opening(data).0
+}
+
+fn blob_opening(data: &[u8]) -> (KZGCommitmentAndProof, [u8; 32], [u8; 32]) {
     let mut blob = [0u8; 4096 * 32];
     for (i, chunk) in data.chunks(31).enumerate() {
         let fe = &mut blob[i * 32..(i + 1) * 32];
@@ -129,12 +136,14 @@ pub fn blob_kzg_commitment_and_proof(data: &[u8]) -> KZGCommitmentAndProof {
     let p = kzg_settings
         .compute_kzg_proof(&blob, &c_kzg::Bytes32::new(challenge_point))
         .unwrap();
-    let proof = p.0;
-
-    KZGCommitmentAndProof {
-        commitment: commitment.to_bytes().into_inner(),
-        proof: proof.to_bytes().into_inner(),
-    }
+    (
+        KZGCommitmentAndProof {
+            commitment: commitment.to_bytes().into_inner(),
+            proof: p.0.to_bytes().into_inner(),
+        },
+        challenge_point,
+        *p.1.as_ref(),
+    )
 }
 
 #[cfg(test)]

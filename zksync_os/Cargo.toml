@@ -49,6 +49,7 @@ debug = false
 [features]
 rv64-guest = []
 rv64-blake2s = ["crypto/rv64-blake2s"]
+rv64-packed-advice = []
 scalloc = ["proof_running_system/scalloc"]
 print_debug_info = ["proof_running_system/error_origins", "proof_running_system/global-alloc"]
 proving = ["crypto/proving", "proof_running_system/proving"]

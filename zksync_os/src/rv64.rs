@@ -10,9 +10,16 @@ static GLOBAL_ALLOC: OptionalGlobalAllocator = OptionalGlobalAllocator;
 struct Advice;
 
 impl proof_running_system::io_oracle::NonDeterminismCSRSourceImplementation for Advice {
+    const PACKED_RESPONSES: bool = cfg!(feature = "rv64-packed-advice");
+
     #[inline(always)]
     fn csr_read_impl() -> usize {
-        bp_runtime::read_word() as usize
+        let word = bp_runtime::read_word();
+        if Self::PACKED_RESPONSES {
+            word
+        } else {
+            u32::try_from(word).expect("advice word exceeds u32") as usize
+        }
     }
     #[inline(always)]
     fn csr_write_impl(value: usize) {

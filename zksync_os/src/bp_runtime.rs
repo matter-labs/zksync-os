@@ -24,14 +24,14 @@ global_asm!(
     "call bp_entry",
 );
 
-pub fn read_word() -> u32 {
+pub fn read_word() -> usize {
     let value: usize;
     // SAFETY: CSR 0x7c0 with rs1=x0 reads one private advice word.
     unsafe {
         asm!("csrrw {value}, 0x7c0, zero", value = out(reg) value,
              options(nomem, nostack));
     }
-    u32::try_from(value).expect("advice word exceeds u32")
+    value
 }
 
 pub fn write_word(value: u32) {

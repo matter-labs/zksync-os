@@ -5,6 +5,10 @@ use zk_ee::{
 };
 
 pub trait NonDeterminismCSRSourceImplementation: 'static + Clone + Copy + core::fmt::Debug {
+    /// Each payload read returns both u32 halves of a response word.
+    /// The length prefix still counts u32s.
+    const PACKED_RESPONSES: bool = false;
+
     fn csr_read_impl() -> usize;
     fn csr_write_impl(value: usize);
 }
@@ -28,7 +32,11 @@ impl<I: NonDeterminismCSRSourceImplementation> Iterator for CsrBasedIOOracleIter
             self.remaining -= 1;
             let low = I::csr_read_impl();
             #[cfg(target_pointer_width = "64")]
-            let low = low | (I::csr_read_impl() << 32);
+            let low = if I::PACKED_RESPONSES {
+                low
+            } else {
+                low | (I::csr_read_impl() << 32)
+            };
             Some(low)
         }
     }
@@ -84,6 +92,12 @@ impl<NDS: NonDeterminismCSRSourceImplementation> IOOracle for CsrBasedIOOracle<N
         assert!(remaining_len == 0);
         // We can expect that length of the result is returned via read.
         let response_words = NDS::csr_read_impl();
+        let response_words = if NDS::PACKED_RESPONSES {
+            u32::try_from(response_words)
+                .map_err(|_| zk_ee::internal_error!("oracle response length exceeds u32"))? as usize
+        } else {
+            response_words
+        };
         if response_words % WORDS_PER_USIZE != 0 {
             return Err(zk_ee::internal_error!("odd RV64 oracle response length"));
         }

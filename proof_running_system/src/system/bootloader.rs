@@ -206,6 +206,11 @@ pub fn run_proving_inner<
     I::csr_write_impl(0xdeadbeef);
     I::csr_write_impl(0);
     let count = I::csr_read_impl();
+    let count = if I::PACKED_RESPONSES {
+        u32::try_from(count).expect("block count exceeds u32") as usize
+    } else {
+        count
+    };
     // Batch proof input stores exactly one chain-config oracle response after
     // the block count. Forward batch-input generation asserts per-block
     // responses are equal, then compacts them to match this read pattern.
