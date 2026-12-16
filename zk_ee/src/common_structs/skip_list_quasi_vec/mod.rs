@@ -135,6 +135,24 @@ impl<'a, T: Sized, const N: usize> Iterator for ListVecIter<'a, T, N> {
         }
     }
 
+    fn nth(&mut self, mut n: usize) -> Option<Self::Item> {
+        loop {
+            let inner = self.inner.as_mut()?;
+            let len = inner.len();
+            if n < len {
+                let item = inner.nth(n);
+                self.remaining -= n + 1;
+                if inner.len() == 0 {
+                    self.inner = self.outer.next().map(|v| v.iter());
+                }
+                return item;
+            }
+            n -= len;
+            self.remaining -= len;
+            self.inner = self.outer.next().map(|v| v.iter());
+        }
+    }
+
     /// Returns the exact size hint for this iterator.
     ///
     /// Since we track the remaining count precisely, we can provide
@@ -145,3 +163,30 @@ impl<'a, T: Sized, const N: usize> Iterator for ListVecIter<'a, T, N> {
 }
 
 impl<'a, T: Sized, const N: usize> ExactSizeIterator for ListVecIter<'a, T, N> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nth_matches_slice_across_event_pages() {
+        let pages: LinkedList<ArrayVec<usize, 4>> =
+            [(0..4).collect(), (4..8).collect(), (8..10).collect()]
+                .into_iter()
+                .collect();
+        let mut outer = pages.iter();
+        let first = outer.next().unwrap();
+        let mut items = ListVecIter::new_from_parts(outer, Some(first.iter()), 10);
+        let all = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        for start in 0..=all.len() {
+            for n in (0..=all.len()).chain([usize::MAX]) {
+                let mut actual = items.clone();
+                let mut expected = all[start..].iter();
+                assert_eq!(actual.nth(n), expected.nth(n));
+                assert_eq!(actual.len(), expected.len());
+                assert!(actual.eq(expected));
+            }
+            assert_eq!(items.next(), all.get(start));
+        }
+    }
+}
