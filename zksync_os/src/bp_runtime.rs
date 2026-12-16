@@ -93,6 +93,27 @@ unsafe extern "C" fn memcmp(left: *const c_void, right: *const c_void, len: usiz
     let right = right.cast::<u8>();
     let mut offset = 0;
     if (left as usize | right as usize) & 7 == 0 {
+        while len - offset >= 64 {
+            let mut equal = true;
+            for limb in 0..8 {
+                let pos = offset + limb * 8;
+                // SAFETY: the aligned 64-byte group is inside both inputs.
+                let (a, b) = unsafe {
+                    (
+                        left.add(pos).cast::<u64>().read(),
+                        right.add(pos).cast::<u64>().read(),
+                    )
+                };
+                if a != b {
+                    equal = false;
+                    break;
+                }
+            }
+            if !equal {
+                break;
+            }
+            offset += 64;
+        }
         while offset + 8 <= len {
             // SAFETY: both addresses are aligned for `u64`, and the eight bytes
             // from `offset` are inside the `len` the caller made readable.
