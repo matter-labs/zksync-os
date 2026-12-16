@@ -82,14 +82,13 @@ pub struct ColdFrameParts<'a, S: EthereumLikeTypes> {
     pub heap: SliceVec<'a, u8>,
     /// returndata location serves to save range information at various points
     pub returndata_location: Range<usize>,
-    /// Bytecode
-    pub bytecode: &'a [u8],
+    /// Code, optionally followed by local cache data. Use code() for EVM-visible bytes.
+    code_buffer: &'a [u8],
     /// Preprocessing result
     pub bytecode_preprocessing: BytecodePreprocessingData<'a, S::Allocator>,
     /// The words of the jumpdest bitmap in `bytecode_preprocessing`, so a jump reads the bitmap
     /// without going through the borrowed/owned distinction
     jumpdest_words: *const usize,
-    products: &'a [[usize; 5]],
     /// Call value
     pub call_value: U256,
     /// Is interpreter call static.
@@ -169,6 +168,11 @@ impl<'a, S: EthereumLikeTypes, T: Tracer<S>> Env<'a, S, T> {
 }
 
 impl<'a, S: EthereumLikeTypes> ColdFrameParts<'a, S> {
+    #[inline(always)]
+    pub fn code(&self) -> &'a [u8] {
+        &self.code_buffer[..self.bytecode_preprocessing.original_bytecode_len]
+    }
+
     /// Installs the code of the frame together with its jumpdest artifacts
     #[inline(always)]
     pub(crate) fn set_code(
@@ -176,8 +180,7 @@ impl<'a, S: EthereumLikeTypes> ColdFrameParts<'a, S> {
         code: &'a [u8],
         preprocessing: BytecodePreprocessingData<'a, S::Allocator>,
     ) {
-        self.products = &[];
-        self.bytecode = code;
+        self.code_buffer = code;
         self.bytecode_preprocessing = preprocessing;
         self.jumpdest_words = self.bytecode_preprocessing.bitmap_words().as_ptr();
     }
@@ -348,7 +351,7 @@ impl<'v, S: EthereumLikeTypes> FrameView<'v, S> {
         system: &'v System<S>,
     ) -> Self {
         Self {
-            instruction_pointer: hot.ip.addr().wrapping_sub(cold.bytecode.as_ptr().addr()),
+            instruction_pointer: hot.ip.addr().wrapping_sub(cold.code_buffer.as_ptr().addr()),
             stack: StackView {
                 base: hot.stack.sp.wrapping_sub(hot.stack.depth),
                 depth: hot.stack.depth,
@@ -415,7 +418,7 @@ impl<'v, S: EthereumLikeTypes> EvmFrameInterface<S> for FrameView<'v, S> {
     }
 
     fn bytecode(&self) -> &[u8] {
-        self.cold.bytecode
+        self.cold.code()
     }
 
     fn call_value(&self) -> &U256 {

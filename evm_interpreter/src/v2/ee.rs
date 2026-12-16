@@ -58,10 +58,9 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
             calldata: &[],
             heap: SliceVec::new(&mut []),
             returndata_location: 0..0,
-            bytecode: &[],
+            code_buffer: &[],
             bytecode_preprocessing: BytecodePreprocessingData::empty(),
             jumpdest_words: core::ptr::null(),
-            products: &[],
             call_value: U256::zero(),
             is_constructor: false,
             gas_paid_for_heap_growth: 0,
@@ -381,14 +380,13 @@ impl<'ee, S: EthereumLikeTypes> ExecutionEnvironment<'ee, S, EvmErrors> for Inte
                         unpadded_code_len as usize,
                         artifacts_len as usize,
                     )?;
+                    // Only the local cache can append decoded products.
+                    let code = if cfg!(all(proving_target, target_arch = "riscv64")) {
+                        bytecode
+                    } else {
+                        code
+                    };
                     self.cold.set_code(code, preprocessing);
-                    #[cfg(all(proving_target, target_arch = "riscv64"))]
-                    {
-                        // Only the local code cache produces this version. Never
-                        // read a table from deployed or serialized artifacts.
-                        self.cold.products =
-                            crate::products::table(bytecode, code.len(), artifacts_len as usize);
-                    }
                 }
                 _ => return Err(internal_error!("Unknown code version").into()),
             }
@@ -743,14 +741,29 @@ mod tests {
         pc: usize,
         stack: &[Word],
         gas: u64,
-        products: &[[usize; 5]],
+        products: &[usize],
         execute: impl FnOnce(&mut Hot<'_, Types>, &ColdFrameParts<'_, Types>),
     ) -> (usize, u64, Vec<Word>) {
+        let buffer;
         let mut frame = Interpreter::<Types>::with_stack(EvmStack::new_in(Global));
         let mut artifacts = BytecodePreprocessingData::create_artifacts_inner(Global, code);
         let padded = artifacts.take_padded_copy(Global, code);
+        let padded = if products.is_empty() {
+            padded
+        } else {
+            let start = (code.len() + crate::CODE_PADDING_BYTES).next_multiple_of(16);
+            let mut bytes = code.to_vec();
+            bytes.resize(start, STOP);
+            bytes.extend(products.iter().flat_map(|w| w.to_ne_bytes()));
+            bytes.extend_from_slice(artifacts.as_slice());
+            buffer = zk_ee::utils::UsizeAlignedByteBox::from_slice_in(&bytes, Global);
+            let bytes = buffer.as_slice();
+            assert!(!crate::products::lookup(bytes, code.len(), pc).is_empty());
+            assert!(crate::products::lookup(bytes, code.len(), pc + 1).is_empty());
+            bytes
+        };
         frame.cold.set_code(padded, artifacts);
-        frame.cold.products = products;
+        assert_eq!(frame.cold.code(), code);
         frame.hot.instruction_pointer = pc;
         frame.hot.resources = GasOnlyResources::from_legacy_gas(gas).unwrap();
         for word in stack {
@@ -760,7 +773,7 @@ mod tests {
                 .push(&U256::from_limbs(*word.as_limbs()))
                 .unwrap();
         }
-        let mut hot = Hot::new(&mut frame.hot, padded);
+        let mut hot = Hot::new(&mut frame.hot, frame.cold.code());
         execute(&mut hot, &frame.cold);
         let remaining = hot.gas_left();
         hot.finish(padded.as_ptr());
@@ -876,15 +889,35 @@ mod tests {
             // A nonzero byte inside the following PUSH is not a chain link.
             code.extend([PUSH32, PUSH32, DUP3, MUL, ADD]);
             let mut words = vec![0; products::words(code.len())];
-            products::decode(&code, &mut words);
-            let table = words.as_chunks::<5>().0;
-            assert_eq!(products::lookup(table, pc + 35).unwrap().0, 1);
-            assert!(products::lookup(table, pc + 36).is_none());
+            assert!(products::decode(&code, &mut words));
+            let entries = &words[code.len().div_ceil(32)..];
+            assert_eq!(entries[5], 1);
+            assert_eq!(entries[10], 3);
+            assert_eq!(entries[15], 0);
             for gas in 3..=53 {
                 let plain = run(&code, pc, &stack, gas, push);
-                let cached = run_with_products(&code, pc, &stack, gas, table, push);
+                let cached = run_with_products(&code, pc, &stack, gas, &words, push);
                 assert_eq!(cached, plain);
             }
+        }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn cached_chain_stops_at_gaps_and_at_a_new_head() {
+        for gap in [vec![STOP], vec![PUSH1, PUSH32], vec![JUMPDEST, ADD]] {
+            let mut code = vec![PUSH32];
+            code.extend([0xff; 32]);
+            code.extend([DUP2, MUL]);
+            let end = code.len();
+            code.extend(gap);
+            code.push(PUSH32);
+            code.extend([0x33; 32]);
+            code.extend([DUP3, MUL, ADD]);
+            let mut words = vec![0; crate::products::words(code.len())];
+            assert!(!crate::products::decode(&code, &mut words));
+            let result = run_with_products(&code, 0, &[Word::from(1)], 100, &words, push);
+            assert_eq!(result, (end, 89, vec![Word::from(1), Word::MAX]));
         }
     }
 

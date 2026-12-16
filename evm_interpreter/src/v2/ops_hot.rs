@@ -208,9 +208,16 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
                 {
                     super::hot::spend_gas(&mut self.resources, gas)?;
                     self.ip = self.ip.wrapping_add(34 + usize::from(add));
-                    let pc = immediate.as_ptr().addr() - cold.bytecode.as_ptr().addr() - 1;
-                    let mut product = match crate::products::lookup(cold.products, pc) {
-                        Some((_, factor)) => factor,
+                    let pc = immediate.as_ptr().addr() - cold.code_buffer.as_ptr().addr() - 1;
+                    let products = crate::products::lookup(
+                        cold.code_buffer,
+                        cold.bytecode_preprocessing.original_bytecode_len,
+                        pc,
+                    );
+                    let mut product = match products.first_chunk::<5>() {
+                        Some(&[_, a, b, c, d]) => {
+                            U256::from_limbs([a as u64, b as u64, c as u64, d as u64])
+                        }
                         None => U256::from_be_bytes(immediate),
                     };
                     // SAFETY: the checked depth selects an initialized word. Read it
@@ -224,8 +231,23 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
                     // that top, so leave it to the next dispatch.
                     if self.stack.depth <= crate::STACK_SIZE - 3 {
                         const COST: u64 = 3 * gas_constants::VERYLOW + gas_constants::LOW;
-                        while self.gas_left() >= COST {
-                            let (depth, mut term) = if cold.products.is_empty() {
+                        if let Some((_, mut rest)) = products.split_first_chunk::<5>() {
+                            while let Some((&[depth, a, b, c, d], tail)) =
+                                rest.split_first_chunk::<5>()
+                            {
+                                rest = tail;
+                                if self.gas_left() < COST {
+                                    break;
+                                }
+                                let term =
+                                    U256::from_limbs([a as u64, b as u64, c as u64, d as u64]);
+                                if depth == 0 || depth > self.stack.depth {
+                                    break;
+                                }
+                                self.accumulate_product(depth, term, &mut product)?;
+                            }
+                        } else {
+                            while self.gas_left() >= COST {
                                 // SAFETY: the previous MUL or ADD is nonzero and hence
                                 // inside the code. The next 36 bytes fit with padding.
                                 let [push, bytes @ .., dup, mul, add] =
@@ -238,25 +260,12 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
                                     break;
                                 }
                                 let depth = usize::from(*dup - opcodes::DUP2);
-                                (depth, U256::from_be_bytes(bytes))
-                            } else {
-                                let pc = self.ip.addr() - cold.bytecode.as_ptr().addr();
-                                let Some(term) = crate::products::lookup(cold.products, pc) else {
+                                let term = U256::from_be_bytes(bytes);
+                                if depth == 0 || depth > self.stack.depth {
                                     break;
-                                };
-                                term
-                            };
-                            if depth == 0 || depth > self.stack.depth {
-                                break;
+                                }
+                                self.accumulate_product(depth, term, &mut product)?;
                             }
-                            super::hot::spend_gas(&mut self.resources, COST)?;
-                            self.ip = self.ip.wrapping_add(36);
-                            // SAFETY: discount the pending push and the
-                            // immediate. Depth is in 1..=self.stack.depth.
-                            term.wrapping_mul_assign(unsafe {
-                                &*self.stack.sp.sub(depth)
-                            });
-                            product += &term;
                         }
                     }
                     return self.stack.push(&product);
@@ -264,6 +273,22 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
             }
         }
         self.push_wide::<32>()
+    }
+
+    #[inline(always)]
+    fn accumulate_product(
+        &mut self,
+        depth: usize,
+        mut term: U256,
+        product: &mut U256,
+    ) -> InstructionResult {
+        const COST: u64 = 3 * gas_constants::VERYLOW + gas_constants::LOW;
+        super::hot::spend_gas(&mut self.resources, COST)?;
+        self.ip = self.ip.wrapping_add(36);
+        // SAFETY: the caller checked the depth below the two pending pushes.
+        term.wrapping_mul_assign(unsafe { &*self.stack.sp.sub(depth) });
+        *product += &term;
+        Ok(())
     }
 
     /// PUSH9..=PUSH32: the immediate is written straight into the slot, reversed
@@ -383,8 +408,9 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
                 )
             };
             // Only gas is metered here. Leave partial execution and stack
-            // underflow to the original handlers.
-            if matches && self.stack.depth > N && self.gas_left() >= cost {
+            // underflow to the original handlers. Group the two frame checks
+            // so RV64 can reject ordinary SWAP1 on the opcode alone.
+            if matches && ((self.stack.depth > N) & (self.gas_left() >= cost)) {
                 super::hot::spend_gas(&mut self.resources, cost)?;
                 self.ip = self.ip.wrapping_add(skip);
                 let top = self.stack.sp.wrapping_sub(1);
@@ -753,7 +779,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
     /// The jump is taken to the valid `dest`
     #[inline(always)]
     fn land_on_jumpdest(&mut self, cold: &ColdFrameParts<'_, S>, dest: usize) -> InstructionResult {
-        let start = cold.bytecode.as_ptr();
+        let start = cold.code_buffer.as_ptr();
         if FUSE_JUMPS {
             self.ip = start.wrapping_add(dest + 1);
             self.jumpdest()?;
@@ -813,7 +839,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
     #[cfg_attr(opcode_profile, inline(never))]
     pub fn pc(&mut self, cold: &ColdFrameParts<'_, S>) -> InstructionResult {
         charge_step(&mut self.resources, gas_constants::BASE, PC_NATIVE_COST)?;
-        let pc = self.ip.addr() - cold.bytecode.as_ptr().addr() - 1;
+        let pc = self.ip.addr() - cold.code_buffer.as_ptr().addr() - 1;
         self.stack.push_u64(pc as u64)
     }
 

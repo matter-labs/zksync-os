@@ -162,41 +162,6 @@ impl<A: Allocator + Clone> BytecodeWithArtifacts<A> {
         self.artifacts_ready = true;
     }
 
-    // Only on a fresh preimage, before any references into the buffer escape.
-    #[cfg(any(
-        all(test, target_pointer_width = "64"),
-        all(target_arch = "riscv64", feature = "proving")
-    ))]
-    fn cache_products(&mut self, budget: &mut usize, allocator: A) {
-        use evm_interpreter::products;
-        if !products::worth_decoding(self.code()) {
-            return;
-        }
-        let count = products::words(self.code_len);
-        let size = self.buffer.len() + count * USIZE_SIZE;
-        if size > *budget {
-            return;
-        }
-        *budget -= size;
-        let old = self.buffer.as_mut_words();
-        let start = old.len() - self.artifacts_len / USIZE_SIZE;
-        let mut buffer = UsizeAlignedByteBox::from_init_fn_in(
-            size / USIZE_SIZE,
-            |dst| {
-                dst[..start].write_copy_of_slice(&old[..start]);
-                dst[start + count..].write_copy_of_slice(&old[start..]);
-                dst[start..start + count].fill(MaybeUninit::new(0));
-                dst.len()
-            },
-            allocator,
-        );
-        products::decode(
-            self.code(),
-            &mut buffer.as_mut_words()[start..start + count],
-        );
-        self.buffer = buffer;
-    }
-
     /// NOTE: it is the buffer on the heap that lives as long as the cache does, not `self`:
     /// the map is free to move its values around when other ones are inserted.
     ///
@@ -239,6 +204,11 @@ impl ExecutableBytecode {
 #[cfg(any(test, all(target_arch = "riscv64", feature = "proving")))]
 const PREPARED_SLOTS: usize = 1024;
 
+#[cfg(any(test, all(target_arch = "riscv64", feature = "proving")))]
+const PRODUCT_REUSE_THRESHOLD: u8 = 4;
+#[cfg(any(test, all(target_arch = "riscv64", feature = "proving")))]
+const MIN_PRODUCT_CODE_SIZE: usize = 4096;
+
 pub struct BytecodeKeccakPreimagesStorage<R: Resources, A: Allocator + Clone = Global> {
     #[cfg(any(
         all(test, target_pointer_width = "64"),
@@ -246,9 +216,16 @@ pub struct BytecodeKeccakPreimagesStorage<R: Resources, A: Allocator + Clone = G
     ))]
     // Bound the total size of replacement buffers, including code copies.
     product_budget: usize,
-    // The map owns the buffers referenced by prepared entries. It only grows.
+    #[cfg(any(
+        all(test, target_pointer_width = "64"),
+        all(target_arch = "riscv64", feature = "proving")
+    ))]
+    // Upgrades are separate allocations. The first view may still be executing.
+    products: alloc::vec::Vec<BytecodeWithArtifacts<A>, A>,
+    // A prepared view borrows its buffer from the map or the append-only
+    // products list. The countdown tracks execution requests, not observations.
     #[cfg(any(test, all(target_arch = "riscv64", feature = "proving")))]
-    prepared: alloc::vec::Vec<Option<(Bytes32, ExecutableBytecode)>, A>,
+    prepared: alloc::vec::Vec<Option<(Bytes32, ExecutableBytecode, u8)>, A>,
     #[cfg(not(any(test, all(target_arch = "riscv64", feature = "proving"))))]
     pub storage: BTreeMap<Bytes32, BytecodeWithArtifacts<A>, A>,
     #[cfg(any(test, all(target_arch = "riscv64", feature = "proving")))]
@@ -278,6 +255,11 @@ impl<R: Resources, A: Allocator + Clone> BytecodeKeccakPreimagesStorage<R, A> {
                 all(target_arch = "riscv64", feature = "proving")
             ))]
             product_budget: 2 * 1024 * 1024,
+            #[cfg(any(
+                all(test, target_pointer_width = "64"),
+                all(target_arch = "riscv64", feature = "proving")
+            ))]
+            products: alloc::vec::Vec::new_in(allocator.clone()),
             storage: BTreeMap::new_in(allocator.clone()),
             allocator,
             hasher: crypto::sha3::Keccak256::new(),
@@ -323,8 +305,20 @@ impl<R: Resources, A: Allocator + Clone> BytecodeKeccakPreimagesStorage<R, A> {
         #[cfg(any(test, all(target_arch = "riscv64", feature = "proving")))]
         {
             let slot = hash.as_usize_array_ref()[0] % PREPARED_SLOTS;
-            if let Some((key, code)) = &self.prepared[slot] {
+            if let Some((key, code, remaining)) = &mut self.prepared[slot] {
                 if key == hash {
+                    #[cfg(target_pointer_width = "64")]
+                    if needs_artifacts && *remaining != 0 {
+                        *remaining -= 1;
+                        if *remaining == 0 {
+                            Self::cache_products(
+                                code,
+                                &mut self.product_budget,
+                                &mut self.products,
+                                self.allocator.clone(),
+                            );
+                        }
+                    }
                     return Ok(*code);
                 }
             }
@@ -332,12 +326,78 @@ impl<R: Resources, A: Allocator + Clone> BytecodeKeccakPreimagesStorage<R, A> {
             // A later execution can extend the visible slice of an observed-only
             // preimage. Only remember views after artifact construction.
             if needs_artifacts {
-                self.prepared[slot] = Some((*hash, code));
+                self.prepared[slot] = Some((
+                    *hash,
+                    code,
+                    if (MIN_PRODUCT_CODE_SIZE..=evm_interpreter::MAX_CODE_SIZE)
+                        .contains(&(code.code_len as usize))
+                    {
+                        PRODUCT_REUSE_THRESHOLD - 1
+                    } else {
+                        0
+                    },
+                ));
             }
             Ok(code)
         }
         #[cfg(not(any(test, all(target_arch = "riscv64", feature = "proving"))))]
         self.load_code::<PROOF_ENV>(hash, resources, oracle, needs_artifacts)
+    }
+
+    #[cfg(any(
+        all(test, target_pointer_width = "64"),
+        all(target_arch = "riscv64", feature = "proving")
+    ))]
+    #[inline(never)]
+    fn cache_products(
+        code: &mut ExecutableBytecode,
+        budget: &mut usize,
+        products: &mut alloc::vec::Vec<BytecodeWithArtifacts<A>, A>,
+        allocator: A,
+    ) {
+        use evm_interpreter::products;
+        let size = code.bytecode.len() + products::words(code.code_len as usize) * USIZE_SIZE;
+        if size > *budget || !products::worth_decoding(code.code()) {
+            return;
+        }
+        let count = products::words(code.code_len as usize);
+        // SAFETY: all bit patterns are valid words. Cached preimages are word aligned.
+        let ([], old, []) = (unsafe { code.bytecode.align_to::<usize>() }) else {
+            return;
+        };
+        let offset = old.len() - code.artifacts_len as usize / USIZE_SIZE;
+        let mut buffer = UsizeAlignedByteBox::from_init_fn_in(
+            size / USIZE_SIZE,
+            |dst| {
+                dst[..offset].write_copy_of_slice(&old[..offset]);
+                dst[offset + count..].write_copy_of_slice(&old[offset..]);
+                dst[offset..offset + count].fill(MaybeUninit::new(0));
+                dst.len()
+            },
+            allocator,
+        );
+        *budget -= size;
+        if !products::decode(
+            code.code(),
+            &mut buffer.as_mut_words()[offset..offset + count],
+        ) {
+            return;
+        }
+        // The guest allocator cannot grow a Vec. Every entry consumes at
+        // least twice the minimum code size from the budget.
+        if products.capacity() == 0 {
+            products.reserve_exact(256);
+        }
+        if products.len() < products.capacity() {
+            let upgraded = BytecodeWithArtifacts {
+                buffer,
+                code_len: code.code_len as usize,
+                artifacts_len: code.artifacts_len as usize,
+                artifacts_ready: true,
+            };
+            *code = upgraded.as_executable();
+            products.push(upgraded);
+        }
     }
 
     #[cfg_attr(
@@ -416,11 +476,6 @@ impl<R: Resources, A: Allocator + Clone> BytecodeKeccakPreimagesStorage<R, A> {
 
             if needs_artifacts {
                 buffered.ensure_artifacts();
-                #[cfg(any(
-                    all(test, target_pointer_width = "64"),
-                    all(target_arch = "riscv64", feature = "proving")
-                ))]
-                buffered.cache_products(&mut self.product_budget, self.allocator.clone());
             }
 
             Ok(self
@@ -591,16 +646,24 @@ mod tests {
 
     #[test]
     #[cfg(target_pointer_width = "64")]
-    fn product_table_preserves_padding_bitmap_and_observed_code() {
-        use evm_interpreter::{opcodes::*, products, CODE_PADDING_BYTES};
-        let mut code = vec![PUSH32];
-        code.extend([JUMPDEST; 32]);
-        code.extend([DUP3, MUL, ADD, JUMPDEST]);
-        code.resize(1024, STOP);
-        let mut bitmap = vec![0; evm_interpreter::artifacts_byte_len(code.len()) / USIZE_SIZE];
-        evm_interpreter::analyze_into(&code, &mut bitmap);
-        let expected: Vec<_> = bitmap.into_iter().flat_map(usize::to_ne_bytes).collect();
-        for (observe, budget) in [(false, 0), (true, 4096), (false, 4096)] {
+    fn only_repeated_execution_upgrades_code_and_preserves_earlier_views() {
+        use evm_interpreter::{opcodes::*, CODE_PADDING_BYTES};
+        for (size, budget, chain) in [
+            (4096, 32768, true),
+            (4096, 0, true),
+            (4095, 32768, true),
+            (4096, 32768, false),
+        ] {
+            let mut code = vec![PUSH32];
+            code.extend([JUMPDEST; 32]);
+            code.extend([DUP3, MUL, if chain { ADD } else { STOP }]);
+            code.push(PUSH32);
+            code.extend([0x33; 32]);
+            code.extend([DUP3, MUL, ADD, JUMPDEST]);
+            code.resize(size, STOP);
+            let mut bitmap = vec![0; evm_interpreter::artifacts_byte_len(code.len()) / USIZE_SIZE];
+            evm_interpreter::analyze_into(&code, &mut bitmap);
+            let expected: Vec<_> = bitmap.into_iter().flat_map(usize::to_ne_bytes).collect();
             let mut preimages = TestPreimages::new_from_parts(Global);
             preimages.product_budget = budget;
             let mut oracle = OneCodeOracle::new(code.clone());
@@ -617,26 +680,33 @@ mod tests {
                     )
                     .unwrap()
             };
-            let observed = observe.then(|| get(false));
-            let view = get(true);
-            let bytes = view.bytecode;
-            assert_eq!(bytes.as_ptr(), get(true).bytecode.as_ptr());
-            if let Some(earlier) = observed {
-                assert_eq!(earlier.bytecode.as_ptr(), bytes.as_ptr());
+            let observed = get(false);
+            let first = get(true);
+            assert_eq!(observed.bytecode.as_ptr(), first.bytecode.as_ptr());
+            for _ in 1..PRODUCT_REUSE_THRESHOLD {
+                assert_eq!(get(false).bytecode.as_ptr(), first.bytecode.as_ptr());
             }
-            assert_eq!(view.code(), code);
-            assert_eq!(view.artifacts_len as usize, expected.len());
-            assert_eq!(&bytes[bytes.len() - expected.len()..], expected);
-            assert_eq!(
-                &bytes[code.len()..code.len() + CODE_PADDING_BYTES],
-                &[0; CODE_PADDING_BYTES]
-            );
-            let table = products::table(bytes, code.len(), expected.len());
-            if observe || budget == 0 {
-                assert!(table.is_empty());
-            } else {
-                assert_eq!(table[0][0], 257);
-                assert_eq!(table[0][1..], [usize::from_ne_bytes([JUMPDEST; 8]); 4]);
+            for _ in 1..PRODUCT_REUSE_THRESHOLD - 1 {
+                assert_eq!(get(true).bytecode.as_ptr(), first.bytecode.as_ptr());
+            }
+            let view = get(true);
+            assert_eq!(get(true).bytecode.as_ptr(), view.bytecode.as_ptr());
+            let upgraded = budget > 0 && size >= MIN_PRODUCT_CODE_SIZE && chain;
+            let slot = hash.as_usize_array_ref()[0] % PREPARED_SLOTS;
+            preimages.prepared[slot] = None;
+            assert_eq!(preimages.products.len(), usize::from(upgraded));
+            assert_eq!(preimages.products.capacity() > 0, upgraded);
+            assert_eq!(view.bytecode.as_ptr() != first.bytecode.as_ptr(), upgraded);
+            assert_eq!(observed.bytecode, code);
+            for item in [first, view] {
+                assert_eq!(item.code(), code);
+                assert_eq!(item.artifacts_len as usize, expected.len());
+                let bytes = item.bytecode;
+                assert_eq!(&bytes[bytes.len() - expected.len()..], expected);
+                assert_eq!(
+                    &bytes[code.len()..code.len() + CODE_PADDING_BYTES],
+                    &[0; CODE_PADDING_BYTES]
+                );
             }
             assert_eq!(oracle.preimage_queries, 1);
         }

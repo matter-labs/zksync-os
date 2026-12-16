@@ -351,7 +351,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         let source_offset = source_offset.try_to_usize();
         resize_heap(cold, &mut self.resources, memory_offset.saturating_add(len))?;
         let source = source_offset
-            .and_then(|offset| cold.bytecode.get(offset..))
+            .and_then(|offset| cold.code().get(offset..))
             .unwrap_or(&[]);
         copy_and_zeropad_nonoverlapping(source, &mut cold.heap[memory_offset..memory_offset + len]);
         Ok(())

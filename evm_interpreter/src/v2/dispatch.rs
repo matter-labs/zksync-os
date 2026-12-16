@@ -24,7 +24,7 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
             cold,
             exit_code,
         } = self;
-        let mut hot = Hot::<S>::new(holder, cold.bytecode);
+        let mut hot = Hot::<S>::new(holder, cold.code());
         loop {
             #[cfg(not(proving_target))]
             let opcode = {
@@ -255,6 +255,6 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                 }
             }
         }
-        hot.finish(cold.bytecode.as_ptr());
+        hot.finish(cold.code_buffer.as_ptr());
     }
 }
