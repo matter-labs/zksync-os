@@ -15,14 +15,23 @@ pub const fn words(code_len: usize) -> usize {
 
 // A sparse sample gates the second pass. A false hit costs space and
 // decoding time only, since the table walk checks actual opcode boundaries.
-pub fn worth_decoding(code: &[u8]) -> bool {
-    code.len() >= 512
-        && code.chunks_exact(73).any(|chunk| {
-            chunk[0] == PUSH32
-                && (DUP3..=DUP16).contains(&chunk[33])
-                && chunk[34] == MUL
-                && chunk[35] == ADD
-        })
+pub fn worth_decoding(mut code: &[u8]) -> bool {
+    // A continuation takes 36 bytes. A stride of two terms plus one
+    // visits each possible alignment in a long chain.
+    while let Some((chunk, rest)) = code.split_first_chunk::<{ 8 * 73 }>() {
+        for i in 0..8 {
+            let at = i * 73;
+            if chunk[at] == PUSH32
+                && (DUP3..=DUP16).contains(&chunk[at + 33])
+                && chunk[at + 34] == MUL
+                && chunk[at + 35] == ADD
+            {
+                return true;
+            }
+        }
+        code = rest;
+    }
+    false
 }
 
 /// Populate zeroed storage of `words(code.len())` words, walking only opcode
@@ -56,6 +65,7 @@ pub fn decode(code: &[u8], table: &mut [usize]) {
 
 /// The local cache adds the table between STOP padding and the jump bitmap.
 #[cfg(target_pointer_width = "64")]
+#[inline(always)]
 pub fn table(bytes: &[u8], code_len: usize, bitmap_len: usize) -> &[[usize; 5]] {
     let start = (code_len + crate::CODE_PADDING_BYTES).next_multiple_of(16);
     let end = bytes.len() - bitmap_len;

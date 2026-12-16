@@ -596,7 +596,7 @@ mod tests {
         let mut code = vec![PUSH32];
         code.extend([JUMPDEST; 32]);
         code.extend([DUP3, MUL, ADD, JUMPDEST]);
-        code.resize(512, STOP);
+        code.resize(1024, STOP);
         let mut bitmap = vec![0; evm_interpreter::artifacts_byte_len(code.len()) / USIZE_SIZE];
         evm_interpreter::analyze_into(&code, &mut bitmap);
         let expected: Vec<_> = bitmap.into_iter().flat_map(usize::to_ne_bytes).collect();
