@@ -111,18 +111,21 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
             .unwrap_or(crate::opcodes::STOP)
     }
 
-    pub fn run(
+    pub fn run<T: Tracer<S>>(
         &mut self,
         system: &mut System<S>,
         hooks: &mut HooksStorage<S, S::Allocator>,
         external_call_dest: &mut Option<EVMCallRequest<S>>,
-        tracer: &mut impl Tracer<S>,
+        tracer: &mut T,
     ) -> Result<ExitCode, EvmSubsystemError>
     where
         S::IO: IOSubsystemExt,
     {
         let mut cycles = 0;
-        let result = loop {
+        let fast = cfg!(all(target_arch = "riscv64", not(feature = "cycle_marker")))
+            && T::SKIP_EVM_STEPS
+            && !Self::PRINT_OPCODES;
+        let result = 'run: loop {
             let opcode = self.get_bytecode_unchecked(self.instruction_pointer);
 
             match crate::opcodes::OpCode::try_from_u8(opcode) {
@@ -143,10 +146,28 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
 
             self.instruction_pointer += 1;
             cycle_marker::opcode_start!();
-            let result = self
-                .gas
-                .spend_gas_and_native(0, STEP_NATIVE_COST)
-                .and_then(|_| match opcode {
+            // On untraced RV64, branch directly to the next step so the
+            // handler's exit value need not spill across the dispatch join.
+            macro_rules! dispatch {
+                ($($pattern:pat => $handler:expr,)+) => {
+                    match opcode {
+                        $($pattern => {
+                            let result: InstructionResult = $handler;
+                            if fast {
+                                cycles += 1;
+                                match result {
+                                    Ok(()) => continue 'run,
+                                    Err(reason) => break 'run reason,
+                                }
+                            }
+                            result
+                        },)+
+                    }
+                };
+            }
+            let result = match self.gas.spend_gas_and_native(0, STEP_NATIVE_COST) {
+                Err(reason) => Err(reason),
+                Ok(()) => dispatch! {
                     opcodes::CREATE => self.create::<false>(system, external_call_dest, tracer),
                     opcodes::CREATE2 => self.create::<true>(system, external_call_dest, tracer),
                     opcodes::CALL => self.call(external_call_dest),
@@ -300,7 +321,8 @@ impl<'ee, S: EthereumLikeTypes> Interpreter<'ee, S> {
                     opcodes::BLOBHASH => self.blobhash(system),
                     opcodes::BLOBBASEFEE => self.blobbasefee(system),
                     x => Err(EvmError::InvalidOpcode(x).into()),
-                });
+                },
+            };
             cycle_marker::opcode_end!(
                 crate::opcodes::OPCODE_JUMPMAP[opcode as usize].unwrap_or("UNKNOWN")
             );

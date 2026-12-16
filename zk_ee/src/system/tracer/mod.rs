@@ -9,6 +9,9 @@ use super::{CallResult, ExecutionEnvironmentLaunchParams, SystemTypes};
 pub mod evm_tracer;
 
 pub trait Tracer<S: SystemTypes> {
+    /// Step callbacks have no observable effect and may be skipped.
+    const SKIP_EVM_STEPS: bool = false;
+
     /// Should return EVM-specific tracer implementation
     fn evm_tracer(&mut self) -> &mut impl EvmTracer<S>;
 
@@ -75,6 +78,8 @@ pub struct NopTracer {
 }
 
 impl<S: SystemTypes> Tracer<S> for NopTracer {
+    const SKIP_EVM_STEPS: bool = true;
+
     #[inline(always)]
     fn on_new_execution_frame(&mut self, _request: &ExecutionEnvironmentLaunchParams<S>) {}
 
