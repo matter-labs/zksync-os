@@ -62,24 +62,43 @@ pub fn derive_flat_storage_key(address: &B160, key: &Bytes32) -> Bytes32 {
     use crypto::blake2s::Blake2s256;
     use crypto::MiniDigest;
     let mut hasher = Blake2s256::new();
-    let mut extended_address = Bytes32::ZERO;
-    extended_address.as_u8_array_mut()[12..]
-        .copy_from_slice(&address.to_be_bytes::<{ B160::BYTES }>());
-    hasher.update(extended_address.as_u8_array_ref());
-    hasher.update(key.as_u8_array_ref());
-    let hash = hasher.finalize();
-    Bytes32::from_array(hash)
+    derive_flat_storage_key_with_hasher(address, key, &mut hasher)
 }
 
+#[inline]
 pub fn derive_flat_storage_key_with_hasher(
     address: &B160,
     key: &Bytes32,
     hasher: &mut crypto::blake2s::Blake2s256,
 ) -> Bytes32 {
-    use crypto::MiniDigest;
-    hasher.update([0u8; 12]);
-    hasher.update(address.to_be_bytes::<{ B160::BYTES }>());
-    hasher.update(key.as_u8_array_ref());
-    let hash = hasher.finalize_reset();
-    Bytes32::from_array(hash)
+    let mut extended_address = Bytes32::ZERO;
+    extended_address.as_u8_array_mut()[12..]
+        .copy_from_slice(&address.to_be_bytes::<{ B160::BYTES }>());
+    Bytes32::from_array(hasher.hash_node(extended_address.as_u8_array_ref(), key.as_u8_array_ref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crypto::{blake2s::Blake2s256, MiniDigest};
+
+    #[test]
+    fn padded_address_and_key_follow_any_buffered_input() {
+        let address = B160::from_be_bytes([0x5a; 20]);
+        let key = Bytes32::from_array(core::array::from_fn(|i| i as u8));
+        let mut hasher = Blake2s256::new();
+        for n in [0, 1, 63, 64, 65, 128, 0] {
+            let prefix = &[0xab; 128][..n];
+            hasher.update(prefix);
+            let mut reference = Blake2s256::new();
+            reference.update(prefix);
+            reference.update([0; 12]);
+            reference.update([0x5a; 20]);
+            reference.update(key.as_u8_array_ref());
+            assert_eq!(
+                derive_flat_storage_key_with_hasher(&address, &key, &mut hasher),
+                Bytes32::from_array(reference.finalize())
+            );
+        }
+    }
 }
