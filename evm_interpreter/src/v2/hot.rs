@@ -376,7 +376,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
 
     /// The opcode at `ip`, advancing past it; `STOP` past the end of the code (the pointer
     /// still advances, as the frame's instruction pointer used to)
-    #[cfg(proving_target)]
+    #[cfg(any(proving_target, test))]
     #[inline(always)]
     pub fn fetch_and_advance(&mut self) -> u8 {
         #[cfg(target_arch = "riscv64")]

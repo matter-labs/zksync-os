@@ -22,8 +22,7 @@ const INLINE_JUMPDEST: bool = cfg!(target_arch = "riscv32");
 
 // Keep the host tracer and per-opcode profiling on the single-step path.
 const FUSE_JUMPS: bool = cfg!(all(
-    proving_target,
-    target_arch = "riscv64",
+    any(test, all(proving_target, target_arch = "riscv64")),
     not(feature = "cycle_marker"),
     not(opcode_profile)
 ));

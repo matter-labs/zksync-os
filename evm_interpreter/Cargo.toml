@@ -22,6 +22,10 @@ cycle_marker = { path = "../cycle_marker" }
 strum_macros = { workspace = true }
 paste = { workspace = true }
 
+[dev-dependencies]
+forward_system = { path = "../forward_system" }
+oracle_provider = { path = "../oracle_provider" }
+
 [features]
 eip-7645 = []
 default = []

@@ -704,3 +704,205 @@ impl<'ee, S: EthereumLikeTypes> ExecutionEnvironment<'ee, S, EvmErrors> for Inte
         Ok(true)
     }
 }
+
+#[cfg(all(test, not(feature = "cycle_marker"), not(opcode_profile)))]
+mod tests {
+    use super::*;
+    use crate::opcodes::*;
+    use crate::v2::Hot;
+    use crate::STACK_SIZE;
+    use alloc::{alloc::Global, vec, vec::Vec};
+    use forward_system::system::system_types::ethereum::EthereumStorageSystemTypes;
+    use oracle_provider::ZkEENonDeterminismSource;
+    use ruint::aliases::U256 as Word;
+    use zk_ee::reference_implementations::GasOnlyResources;
+
+    type Types = EthereumStorageSystemTypes<ZkEENonDeterminismSource>;
+
+    // Check the PC after one handler so that falling back to unfused dispatch cannot pass.
+    fn run(
+        code: &[u8],
+        pc: usize,
+        stack: &[Word],
+        gas: u64,
+        execute: impl FnOnce(&mut Hot<'_, Types>, &ColdFrameParts<'_, Types>),
+    ) -> (usize, u64, Vec<Word>) {
+        let mut frame = Interpreter::<Types>::with_stack(EvmStack::new_in(Global));
+        let mut artifacts = BytecodePreprocessingData::create_artifacts_inner(Global, code);
+        let padded = artifacts.take_padded_copy(Global, code);
+        frame.cold.set_code(padded, artifacts);
+        frame.hot.instruction_pointer = pc;
+        frame.hot.resources = GasOnlyResources::from_legacy_gas(gas).unwrap();
+        for word in stack {
+            frame
+                .hot
+                .stack
+                .push(&U256::from_limbs(*word.as_limbs()))
+                .unwrap();
+        }
+        let mut hot = Hot::new(&mut frame.hot, padded);
+        execute(&mut hot, &frame.cold);
+        let remaining = hot.gas_left();
+        hot.finish(padded.as_ptr());
+        let mut result = Vec::new();
+        while let Ok(word) = frame.hot.stack.pop_1() {
+            result.push(Word::from_limbs(*word.as_limbs()));
+        }
+        result.reverse();
+        (frame.hot.instruction_pointer, remaining, result)
+    }
+
+    fn push(hot: &mut Hot<'_, Types>, cold: &ColdFrameParts<'_, Types>) {
+        match hot.fetch_and_advance() {
+            PUSH1 => hot.push1(),
+            PUSH2 => hot.push2(cold),
+            PUSH32 => hot.push32(),
+            op => panic!("unexpected opcode {op}"),
+        }
+        .unwrap();
+    }
+
+    #[test]
+    fn push32_reads_the_original_dup_source_before_replacing_the_top() {
+        let bytes: [u8; 32] = core::array::from_fn(|i| (17 * i) as u8);
+        let k = Word::from_be_bytes(bytes);
+        for dup in DUP2..=DUP16 {
+            let depth = usize::from(dup - DUP1);
+            for len in [depth - 1, depth, STACK_SIZE - 2, STACK_SIZE - 1] {
+                let stack: Vec<_> = (0..len).map(|i| Word::MAX - Word::from(i)).collect();
+                for add in [false, true] {
+                    let mut code = vec![PUSH32];
+                    code.extend(bytes);
+                    code.extend([dup, MUL]);
+                    if add {
+                        code.push(ADD);
+                    }
+                    let cost = if add { 14 } else { 11 };
+                    for gas in [cost - 1, cost] {
+                        let mut expected = stack.clone();
+                        let (pc, spent) = if len < depth || len > STACK_SIZE - 2 || gas < cost {
+                            expected.push(k);
+                            (33, 3)
+                        } else {
+                            let product = k * stack[len - depth];
+                            if add {
+                                expected[len - 1] += product;
+                            } else {
+                                expected.push(product);
+                            }
+                            (code.len(), cost)
+                        };
+                        assert_eq!(
+                            run(&code, 0, &stack, gas, push),
+                            (pc, gas - spent, expected)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_push_reads_zero_bytes_and_stops_in_frame_padding() {
+        for width in [1, 2, 32] {
+            for n in 0..width {
+                let mut code = vec![PUSH1 + width as u8 - 1];
+                code.extend(core::iter::repeat_n(JUMPDEST, n));
+                let mut bytes = [0u8; 32];
+                bytes[32 - width..32 - width + n].fill(JUMPDEST);
+                let actual = run(&code, 0, &[Word::from(7)], 14, |hot, cold| {
+                    push(hot, cold);
+                    assert_eq!(hot.fetch_and_advance(), STOP);
+                });
+                assert_eq!(
+                    actual,
+                    (
+                        width + 2,
+                        11,
+                        vec![Word::from(7), Word::from_be_bytes(bytes)]
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn push1_pairs_at_each_alignment_and_stack_boundary() {
+        let x = Word::from_limbs([u64::MAX, 123, 456, 1 << 63]);
+        for pc in 0..8 {
+            for len in [0, 1, 2, 15, 64, STACK_SIZE - 1] {
+                let mut stack = vec![Word::from(7); len];
+                if let Some(top) = stack.last_mut() {
+                    *top = x;
+                }
+                for n in [0u8, 1, 63, 64, 65, 127, 128, 191, 192, 255] {
+                    for (op, value) in [
+                        (ADD, x + Word::from(n)),
+                        (SHL, x << n),
+                        (SHR, x >> n),
+                        (SAR, x.arithmetic_shr(n as usize)),
+                    ] {
+                        let mut code = vec![STOP; pc];
+                        code.extend([PUSH1, n, op]);
+                        let mut expected = stack.clone();
+                        if let Some(top) = expected.last_mut() {
+                            *top = value;
+                        } else {
+                            expected.push(Word::from(n));
+                        }
+                        let (end, left) = if len == 0 { (pc + 2, 3) } else { (pc + 3, 0) };
+                        assert_eq!(run(&code, pc, &stack, 6, push), (end, left, expected));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn jump_after_product_checks_the_bitmap_and_lands_before_push2_mul() {
+        for (jump, condition) in [(JUMP, 1), (JUMPI, 1), (JUMPI, 0)] {
+            let mut stack = vec![Word::from(1)];
+            if jump == JUMPI {
+                stack.push(Word::from(condition));
+            }
+            let mut code = vec![PUSH32];
+            code.extend([0; 32]);
+            code.extend([if jump == JUMP { DUP2 } else { DUP3 }, MUL, jump]);
+            let fallthrough = code.len();
+            // The first JUMPDEST byte is a PUSH immediate, the second is a valid target.
+            code.extend([STOP, PUSH1, JUMPDEST]);
+            let dest = code.len();
+            code.extend([JUMPDEST, PUSH2, 0xab, 0xcd, MUL]);
+            for target in [dest - 1, dest] {
+                code[32] = target as u8;
+                let actual = run(&code, 0, &stack, 40, |hot, cold| {
+                    push(hot, cold);
+                    assert_eq!(hot.fetch_and_advance(), jump);
+                    let result = if jump == JUMP {
+                        hot.jump(cold)
+                    } else {
+                        hot.jumpi(cold)
+                    };
+                    if condition == 0 {
+                        result.unwrap();
+                        assert_eq!(hot.fetch_and_advance(), STOP);
+                    } else if target != dest {
+                        assert_eq!(result, Err(EvmError::InvalidJump.into()));
+                    } else {
+                        result.unwrap();
+                        push(hot, cold);
+                    }
+                });
+                let left = 40 - 11 - if jump == JUMP { 8 } else { 10 };
+                let expected = if condition == 0 {
+                    (fallthrough + 1, left, vec![Word::from(1)])
+                } else if target != dest {
+                    (fallthrough, left, vec![Word::from(1)])
+                } else {
+                    (code.len(), left - 1 - 8, vec![Word::from(0xabcd)])
+                };
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+}
