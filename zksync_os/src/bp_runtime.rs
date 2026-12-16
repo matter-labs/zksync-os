@@ -1,5 +1,6 @@
 //! Binbender entry, advice and exit for the isolated RV64 port.
 use core::arch::{asm, global_asm};
+use core::ffi::c_void;
 
 // SAFETY: the linker supplies disjoint code, data, stack and heap ranges.
 // Startup runs once, with an aligned stack, and clears BSS before Rust.
@@ -83,3 +84,50 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         asm!("li t0, 0x1ffff8", "jr t0", options(noreturn));
     }
 }
+/// `memcmp` that compares word-aligned operands by words; the one of
+/// compiler-builtins compares every byte. Equality tests of limbs and hashes
+/// are 32 or more aligned bytes.
+///
+/// # Safety
+/// Both pointers must be valid for reads of `len` bytes.
+#[no_mangle]
+unsafe extern "C" fn memcmp(left: *const c_void, right: *const c_void, len: usize) -> i32 {
+    let left = left.cast::<u8>();
+    let right = right.cast::<u8>();
+    let mut offset = 0;
+    if (left as usize | right as usize) & 7 == 0 {
+        while offset + 8 <= len {
+            // SAFETY: both addresses are aligned for `u64`, and the eight bytes
+            // from `offset` are inside the `len` the caller made readable.
+            let (a, b) = unsafe {
+                (
+                    left.add(offset).cast::<u64>().read(),
+                    right.add(offset).cast::<u64>().read(),
+                )
+            };
+            if a != b {
+                // The bytes below find the first difference in this word.
+                break;
+            }
+            offset += 8;
+        }
+    }
+    while offset < len {
+        // SAFETY: `offset < len`.
+        let (a, b) = unsafe { (*left.add(offset), *right.add(offset)) };
+        if a != b {
+            return i32::from(a) - i32::from(b);
+        }
+        offset += 1;
+    }
+    0
+}
+
+/// # Safety
+/// As `memcmp`.
+#[no_mangle]
+unsafe extern "C" fn bcmp(left: *const c_void, right: *const c_void, len: usize) -> i32 {
+    // SAFETY: the caller's contract is the one of `memcmp`.
+    unsafe { memcmp(left, right, len) }
+}
+global_asm!(include_str!("memcpy.S"));
