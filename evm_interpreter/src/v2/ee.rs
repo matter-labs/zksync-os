@@ -796,6 +796,43 @@ mod tests {
     }
 
     #[test]
+    fn push1_sar_preserves_signed_words_and_the_push_prefix() {
+        let limbs = [
+            0xfedc_ba98_7654_3210,
+            0x2345_6789_abcd_ef01,
+            0x1234_5678_9abc_def0,
+            0x4567_89ab_cdef_0123,
+        ];
+        let positive = Word::from_limbs(limbs);
+        for word in [Word::ZERO, Word::MAX, positive, !positive] {
+            for shift in 0..=u8::MAX {
+                let expected = if word.bit(255) {
+                    !((!word) >> usize::from(shift))
+                } else {
+                    word >> usize::from(shift)
+                };
+                let code = [PUSH1, shift, SAR];
+                assert_eq!(
+                    run(&code, 0, &[word], 6, push),
+                    (3, 0, vec![expected])
+                );
+                assert_eq!(
+                    run(&code, 0, &[word], 5, push),
+                    (2, 2, vec![word, Word::from(shift)])
+                );
+                assert_eq!(
+                    run(&code[..2], 0, &[word], 6, push),
+                    (2, 3, vec![word, Word::from(shift)])
+                );
+                assert_eq!(
+                    run(&code[..1], 0, &[word], 6, push),
+                    (2, 3, vec![word, Word::ZERO])
+                );
+            }
+        }
+    }
+
+    #[test]
     fn push32_reads_the_original_dup_source_before_replacing_the_top() {
         let bytes: [u8; 32] = core::array::from_fn(|i| (17 * i) as u8);
         let k = Word::from_be_bytes(bytes);

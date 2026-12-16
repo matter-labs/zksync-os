@@ -111,7 +111,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
                     opcodes::ADD => *top += &U256::from_limbs([u64::from(immediate), 0, 0, 0]),
                     opcodes::SHL => *top <<= immediate,
                     opcodes::SHR => *top >>= immediate,
-                    _ => top.arithmetic_shr_assign(immediate as usize),
+                    _ => Self::sar_immediate(top, p[0]),
                 }
                 return Ok(());
             }
@@ -158,6 +158,26 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
             }
         }
         self.push_small::<1>()
+    }
+
+    #[inline(always)]
+    fn sar_immediate(top: &mut U256, shift: u8) {
+        if shift >= 192 {
+            let high = top.as_limbs()[3] as i64;
+            let fill = (high >> 63) as u64;
+            *top.as_limbs_mut() = [(high >> (shift - 192)) as u64, fill, fill, fill];
+        } else if (1..64).contains(&shift) {
+            let [a, b, c, d] = *top.as_limbs();
+            let back = 64 - shift;
+            *top.as_limbs_mut() = [
+                (a >> shift) | (b << back),
+                (b >> shift) | (c << back),
+                (c >> shift) | (d << back),
+                ((d as i64) >> shift) as u64,
+            ];
+        } else if shift != 0 {
+            top.arithmetic_shr_assign(shift as usize);
+        }
     }
 
     /// PUSH1..=PUSH8: the immediate is assembled into a `u64`. The pointer is advanced first
