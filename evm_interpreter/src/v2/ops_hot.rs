@@ -194,7 +194,7 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
         if FUSE_JUMPS && S::CODE_IS_PADDED
             && TypeId::of::<S::Resources>() == TypeId::of::<GasOnlyResources>()
         {
-            const { assert!(crate::CODE_PADDING_BYTES >= 35) }
+            const { assert!(crate::CODE_PADDING_BYTES >= 36) }
             // SAFETY: the immediate and three successors fit in the code and STOP padding.
             let [immediate @ .., dup, mul, next] = unsafe { &*self.ip.cast::<[u8; 35]>() };
             if *mul == opcodes::MUL && (opcodes::DUP2..=opcodes::DUP16).contains(dup) {
@@ -215,6 +215,37 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
                     if add {
                         *self.stack.top_mut()? += &product;
                         return Ok(());
+                    }
+                    // The running top is still local. A later DUP2 would read
+                    // that top, so leave it to the next dispatch.
+                    if self.stack.depth <= crate::STACK_SIZE - 3 {
+                        const COST: u64 = 3 * gas_constants::VERYLOW + gas_constants::LOW;
+                        while self.gas_left() >= COST {
+                            // SAFETY: the previous MUL or ADD is nonzero and hence
+                            // inside the code. The next 36 bytes fit with padding.
+                            let [push, bytes @ .., dup, mul, add] =
+                                unsafe { &*self.ip.cast::<[u8; 36]>() };
+                            if *push != opcodes::PUSH32
+                                || *mul != opcodes::MUL
+                                || *add != opcodes::ADD
+                                || !(opcodes::DUP3..=opcodes::DUP16).contains(dup)
+                            {
+                                break;
+                            }
+                            let depth = usize::from(*dup - opcodes::DUP2);
+                            if depth > self.stack.depth {
+                                break;
+                            }
+                            super::hot::spend_gas(&mut self.resources, COST)?;
+                            self.ip = self.ip.wrapping_add(36);
+                            let mut term = U256::from_be_bytes(bytes);
+                            // SAFETY: discount the pending push and the
+                            // immediate. Depth is in 1..=self.stack.depth.
+                            term.wrapping_mul_assign(unsafe {
+                                &*self.stack.sp.sub(depth)
+                            });
+                            product += &term;
+                        }
                     }
                     return self.stack.push(&product);
                 }

@@ -803,6 +803,39 @@ mod tests {
     }
 
     #[test]
+    fn push32_chain_stops_before_an_unaffordable_or_invalid_term() {
+        let factor = Word::MAX - Word::from(1);
+        let mut code = vec![PUSH32];
+        code.extend(factor.to_be_bytes::<32>());
+        code.extend([DUP2, MUL]);
+        let first = code.len();
+        for dup in [DUP3, DUP4, DUP2] {
+            code.push(PUSH32);
+            code.extend(factor.to_be_bytes::<32>());
+            code.extend([dup, MUL, ADD]);
+        }
+        for len in [1, 2, STACK_SIZE - 3, STACK_SIZE - 2] {
+            let stack: Vec<_> = (0..len).map(|i| Word::MAX - Word::from(i)).collect();
+            for gas in 11..=53 {
+                let mut expected = stack.clone();
+                let mut sum = factor * stack[len - 1];
+                let mut spent = 11;
+                let mut end = first;
+                for depth in [1, 2] {
+                    if len > STACK_SIZE - 3 || len < depth || gas - spent < 14 {
+                        break;
+                    }
+                    sum += factor * stack[len - depth];
+                    spent += 14;
+                    end += 36;
+                }
+                expected.push(sum);
+                assert_eq!(run(&code, 0, &stack, gas, push), (end, gas - spent, expected));
+            }
+        }
+    }
+
+    #[test]
     fn truncated_push_reads_zero_bytes_and_stops_in_frame_padding() {
         for width in [1, 2, 32] {
             for n in 0..width {
