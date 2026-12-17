@@ -53,7 +53,7 @@ impl<'m> Operand<'m> {
     }
 
     /// The operand of a querier in this process, a `T`
-    fn native_value<T: Copy>(&self) -> T {
+    pub(super) fn native_value<T: Copy>(&self) -> T {
         assert_eq!(
             self.size(),
             size_of::<T>(),

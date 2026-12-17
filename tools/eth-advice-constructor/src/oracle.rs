@@ -6,8 +6,10 @@ use alloy_rlp::{Decodable, Encodable};
 use basic_system::system_implementation::ethereum_storage_model::{
     caches::account_properties::EthereumAccountProperties, vec_trait::VecCtor, EthereumMPT,
 };
+use basic_system::system_implementation::ethereum_storage_model::{
+    ByteBuffer, Interner, InterningBuffer, PreimagesOracle,
+};
 use forward_system::run::{query_processors::*, PreimageSource};
-use basic_system::system_implementation::ethereum_storage_model::{ByteBuffer, Interner, InterningBuffer, PreimagesOracle};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -21,7 +23,9 @@ impl PreimageSource for Shared {
 
 impl PreimagesOracle for Shared {
     fn provide_preimage<'a, I: Interner<'a> + 'a>(
-        &mut self, key: &[u8; 32], interner: &mut I,
+        &mut self,
+        key: &[u8; 32],
+        interner: &mut I,
     ) -> Result<&'a [u8], ()> {
         let data = self.0.get(&Bytes32::from_array(*key)).ok_or(())?;
         let mut buffer = interner.get_buffer(data.len())?;
@@ -44,9 +48,13 @@ pub fn make_eth_block_oracle(
     block_header: Header,
     withdrawals: Vec<u8>,
     mode: RunMode,
+    recoveries: Option<
+        std::sync::mpsc::Receiver<
+            callable_oracles::field_hints::recovery_prefetch::PreparedRecovery,
+        >,
+    >,
 ) -> ZkEENonDeterminismSource {
     use crypto::MiniDigest;
-
 
     let mut headers: Vec<Header> = witness
         .headers
@@ -166,7 +174,12 @@ pub fn make_eth_block_oracle(
             callable_oracles::blob_kzg_commitment::NativeBlobCommitmentAndProofQuery,
         );
         oracle.add_external_processor(callable_oracles::arithmetic::NativeArithmeticQuery);
-        oracle.add_external_processor(callable_oracles::field_hints::NativeFieldOpsQuery);
+        if let Some(recoveries) = recoveries {
+            use callable_oracles::field_hints::recovery_prefetch::NativeFieldOpsWithRecovery;
+            oracle.add_external_processor(NativeFieldOpsWithRecovery::new(recoveries));
+        } else {
+            oracle.add_external_processor(callable_oracles::field_hints::NativeFieldOpsQuery);
+        }
     } else {
         oracle.add_external_processor(
             callable_oracles::blob_kzg_commitment::BlobCommitmentAndProofQuery,

@@ -259,6 +259,10 @@ impl OracleQueryProcessor for NativeFieldOpsQuery {
     }
 }
 
+/// Recovery witnesses prepared from the block's signed transactions.
+#[cfg(feature = "evaluate")]
+pub mod recovery_prefetch;
+
 #[cfg(test)]
 mod native_query_tests {
     use super::*;

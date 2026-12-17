@@ -1,12 +1,14 @@
 use std::{fs, path::Path};
 
-use alloy::consensus::Header;
+use alloy::consensus::{Header, Transaction as _};
+use alloy::primitives::Signature;
 use alloy_rlp::Encodable;
 use alloy_rpc_types_debug::ExecutionWitness;
 use basic_bootloader::bootloader::{
     block_flow::ethereum::PectraForkHeader, config::BasicBootloaderForwardETHLikeConfig,
     transaction_flow::ethereum::EthereumTransactionFlow, BasicBootloader,
 };
+use callable_oracles::field_hints::recovery_prefetch::PreparedRecovery;
 use forward_system::{
     run::{result_keeper::ForwardRunningResultKeeper, test_impl::NoopTxCallback},
     system::system_types::ethereum::EthereumStorageSystemTypesWithPostOps,
@@ -26,7 +28,15 @@ struct RpcResult<T> {
 type Block = alloy::rpc::types::Block<alloy::rpc::types::Transaction, alloy::rpc::types::Header>;
 type AdvicePublisher = Box<dyn FnMut(&[u64])>;
 
+type RpcTx = alloy::rpc::types::Transaction;
+
+struct RecoveryWork {
+    cpus: Vec<usize>,
+    txs: Vec<RpcTx>,
+}
+
 pub struct Input {
+    recovery: Option<RecoveryWork>,
     header: Header,
     transactions: Vec<zksync_os_interface::traits::EncodedTx>,
     witness: ExecutionWitness,
@@ -44,11 +54,17 @@ pub fn stage(
     let block = block.result;
     let header: Header = block.header.into();
     anyhow::ensure!(header.number == expected_block, "native input block number");
-    let transactions: Vec<_> = block
-        .transactions
-        .into_transactions()
-        .map(encode_alloy_rpc_tx)
-        .collect();
+    let txs: Vec<_> = block.transactions.into_transactions().collect();
+    let recovery = std::env::var("BP_RECOVERY_CPUS")
+        .ok()
+        .map(|cpus| RecoveryWork {
+            cpus: cpus
+                .split(',')
+                .map(|cpu| cpu.parse().expect("recovery CPU"))
+                .collect(),
+            txs: txs.clone(),
+        });
+    let transactions: Vec<_> = txs.into_iter().map(encode_alloy_rpc_tx).collect();
     anyhow::ensure!(
         transactions.len() == expected_transactions,
         "native input transaction count"
@@ -58,6 +74,7 @@ pub fn stage(
         values.encode(&mut withdrawals);
     }
     Ok(Input {
+        recovery,
         header,
         transactions,
         witness: witness.result,
@@ -65,8 +82,78 @@ pub fn stage(
     })
 }
 
-pub fn construct(input: Input, publish: AdvicePublisher) -> anyhow::Result<([u64; 8], usize)> {
+pub fn construct(mut input: Input, publish: AdvicePublisher) -> anyhow::Result<([u64; 8], usize)> {
+    let Some(RecoveryWork { cpus, txs }) = input.recovery.take() else {
+        return run(input, publish, None);
+    };
+    anyhow::ensure!(
+        !cpus.is_empty() && cpus.len() <= 8,
+        "one to eight recovery CPUs"
+    );
+    std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::channel();
+        let stride = cpus.len();
+        for (index, cpu) in cpus.into_iter().enumerate() {
+            let txs = &txs;
+            let send = send.clone();
+            scope.spawn(move || {
+                pin_helper(cpu);
+                for tx in txs.iter().skip(index).step_by(stride) {
+                    let recovered = tx.as_recovered();
+                    let envelope = recovered.inner();
+                    let prepare = |digest: [u8; 32], sig: &Signature| {
+                        if let Some(answer) = PreparedRecovery::compute(
+                            digest,
+                            sig.r().to_be_bytes(),
+                            sig.s().to_be_bytes(),
+                            sig.v(),
+                        ) {
+                            return send.send(answer).is_ok();
+                        }
+                        true
+                    };
+                    if !prepare(envelope.signature_hash().0, envelope.signature()) {
+                        return;
+                    }
+                    for auth in tx.authorization_list().into_iter().flatten() {
+                        if let Ok(sig) = auth.signature() {
+                            if !prepare(auth.inner().signature_hash().0, &sig) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        drop(send);
+        run(input, publish, Some(receive))
+    })
+}
+
+fn pin_helper(cpu: usize) {
+    assert!(cpu < libc::CPU_SETSIZE as usize);
+    // SAFETY: cpu_set_t is a C bit set; the zero value denotes no CPUs.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: CPU_SET bounds are checked above. PID zero applies to this worker only.
+    let result = unsafe {
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set)
+    };
+    assert_eq!(
+        result,
+        0,
+        "pin recovery worker: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+fn run(
+    input: Input,
+    publish: AdvicePublisher,
+    recoveries: Option<std::sync::mpsc::Receiver<PreparedRecovery>>,
+) -> anyhow::Result<([u64; 8], usize)> {
     let Input {
+        recovery: _,
         header,
         transactions,
         witness,
@@ -79,6 +166,7 @@ pub fn construct(input: Input, publish: AdvicePublisher) -> anyhow::Result<([u64
         header.clone(),
         withdrawals,
         RunMode::NativeRunSavingForRiscV,
+        recoveries,
     );
     let mut source = ReadWitnessSource::new_for_native_layout_guest(oracle);
     source.stream_packed_words(publish);
