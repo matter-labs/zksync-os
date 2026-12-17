@@ -463,6 +463,27 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
     pub fn mul(&mut self) -> InstructionResult {
         charge_step(&mut self.resources, gas_constants::LOW, MUL_NATIVE_COST)?;
         let (op1, op2) = self.stack.pop_1_and_peek_mut()?;
+        #[cfg(all(proving_target, target_arch = "riscv64"))]
+        {
+            let [a, a1, a2, a3] = *op1.as_limbs();
+            let [b, b1, b2, b3] = *op2.as_limbs();
+            let a_narrow = a1 | a2 | a3 == 0;
+            let b_narrow = b1 | b2 | b3 == 0;
+            if a_narrow && b_narrow {
+                let product = u128::from(a) * u128::from(b);
+                *op2 = U256::from_limbs([product as u64, (product >> 64) as u64, 0, 0]);
+                return Ok(());
+            }
+            if a_narrow {
+                Self::mul_by_word(op2.as_limbs_mut(), a);
+                return Ok(());
+            }
+            if b_narrow {
+                *op2.as_limbs_mut() = *op1.as_limbs();
+                Self::mul_by_word(op2.as_limbs_mut(), b);
+                return Ok(());
+            }
+        }
         op2.wrapping_mul_assign(op1);
         Ok(())
     }
@@ -728,14 +749,10 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
                 {
                     super::hot::spend_gas(&mut self.resources, GAS)?;
                     self.ip = self.ip.wrapping_add(3);
-                    let factor = u128::from(u16::from_be_bytes([hi, lo]));
-                    // Each carry is at most 16 bits. Discard the last one modulo 2^256.
-                    let mut carry = 0;
-                    for limb in self.stack.top_mut()?.as_limbs_mut() {
-                        let product = u128::from(*limb) * factor + carry;
-                        *limb = product as u64;
-                        carry = product >> 64;
-                    }
+                    Self::mul_by_word(
+                        self.stack.top_mut()?.as_limbs_mut(),
+                        u64::from(u16::from_be_bytes([hi, lo])),
+                    );
                     return Ok(());
                 }
             }
@@ -744,6 +761,18 @@ impl<'h, S: EthereumLikeTypes> Hot<'h, S> {
             }
         }
         self.push_small::<2>()
+    }
+
+    #[inline(always)]
+    fn mul_by_word(limbs: &mut [u64; 4], factor: u64) {
+        let factor = u128::from(factor);
+        let mut carry = 0;
+        // The incoming carry is at most the factor, so the sum fits in u128.
+        for limb in limbs {
+            let product = u128::from(*limb) * factor + carry;
+            *limb = product as u64;
+            carry = product >> 64;
+        }
     }
 
     /// Leave the condition in its stack slot until JUMPI succeeds. On an exceptional
