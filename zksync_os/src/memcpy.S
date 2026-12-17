@@ -4,6 +4,7 @@
 .globl memcpy
 .type memcpy,@function
 memcpy:
+.Lforward:
     .option push
     .option norvc
     or t0, a0, a1
@@ -222,6 +223,58 @@ memcpy:
     ret
 .option pop
 .size memcpy, .-memcpy
+
+// memmove shares the forward word path for aligned left shifts. Right
+// shifts with overlap must consume each group from high addresses down.
+.section .text.memmove,"ax"
+.globl memmove
+.type memmove,@function
+memmove:
+    .option push
+    .option norvc
+    .option norelax
+    beq a0, a1, .Lmove_done
+    sub t0, a0, a1
+    bltu t0, a2, .Lbackward
+    // Disjoint or destination below source.
+    j .Lforward
+.Lbackward:
+    add a3, a0, a2
+    add a1, a1, a2
+    or t0, a0, a1
+    or t0, t0, a2
+    andi t0, t0, 7
+    bnez t0, .Lback_bytes
+    // Each load/store pair takes eight bytes of code. The suffix copies
+    // the last len % 256 bytes before the complete groups.
+    andi t0, a2, 248
+    sub a3, a3, t0
+    sub a1, a1, t0
+    la t1, .Lback_end
+    sub t1, t1, t0
+    jr t1
+.Lback_group:
+    addi a3, a3, -256
+    addi a1, a1, -256
+    .set .Lback_off,248
+    .rept 32
+    ld t1, .Lback_off(a1)
+    sd t1, .Lback_off(a3)
+    .set .Lback_off,.Lback_off-8
+    .endr
+.Lback_end:
+    bne a3, a0, .Lback_group
+.Lmove_done:
+    ret
+.Lback_bytes:
+    lbu t1, -1(a1)
+    sb t1, -1(a3)
+    addi a1, a1, -1
+    addi a3, a3, -1
+    bne a3, a0, .Lback_bytes
+    ret
+    .option pop
+.size memmove, .-memmove
 
 // SAFETY: Only caller-saved registers are used. Byte stores handle the
 // unaligned prefix and tail. The word loop ends at floor((dst+n)/8)*8.
