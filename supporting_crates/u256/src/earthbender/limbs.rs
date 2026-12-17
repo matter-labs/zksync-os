@@ -1,24 +1,24 @@
 //! The limb arithmetic under [`super::U256`].
 //!
-//! With `cfg(binbender_carry_ops)` (the RV64 machine of Binbender) a limb of a sum or of a
+//! With `cfg(earthbender_carry_ops)` (the RV64 machine of Earthbender) a limb of a sum or of a
 //! difference is one instruction and the 512-bit product is a routine on them: both are
 //! airbender-crypto's (`limb_carry`), which has the instructions under its fields too. Without
 //! the cfg the same functions are `ruint`'s, so that the type builds and is tested on a host;
 //! the instructions themselves run on the guest only.
 
-#[cfg(binbender_carry_ops)]
+#[cfg(earthbender_carry_ops)]
 use crypto::limb_carry;
-#[cfg(not(binbender_carry_ops))]
+#[cfg(not(earthbender_carry_ops))]
 use ruint::aliases::U256 as Ruint;
 
 /// `a + b` modulo `2^256`, and whether it carried
 #[inline(always)]
 pub(super) fn add(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
-    #[cfg(binbender_carry_ops)]
+    #[cfg(earthbender_carry_ops)]
     {
         limb_carry::add(*a, b)
     }
-    #[cfg(not(binbender_carry_ops))]
+    #[cfg(not(earthbender_carry_ops))]
     {
         let (sum, carry) = Ruint::from_limbs(*a).overflowing_add(Ruint::from_limbs(*b));
         (sum.into_limbs(), carry)
@@ -28,11 +28,11 @@ pub(super) fn add(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
 /// `a - b` modulo `2^256`, and whether it borrowed
 #[inline(always)]
 pub(super) fn sub(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
-    #[cfg(binbender_carry_ops)]
+    #[cfg(earthbender_carry_ops)]
     {
         limb_carry::sub(*a, b)
     }
-    #[cfg(not(binbender_carry_ops))]
+    #[cfg(not(earthbender_carry_ops))]
     {
         let (difference, borrow) = Ruint::from_limbs(*a).overflowing_sub(Ruint::from_limbs(*b));
         (difference.into_limbs(), borrow)
@@ -42,11 +42,11 @@ pub(super) fn sub(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
 /// `a + b` modulo `2^256`
 #[inline(always)]
 pub(super) fn wrapping_add(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
-    #[cfg(binbender_carry_ops)]
+    #[cfg(earthbender_carry_ops)]
     {
         limb_carry::wrapping_add(*a, b)
     }
-    #[cfg(not(binbender_carry_ops))]
+    #[cfg(not(earthbender_carry_ops))]
     {
         Ruint::from_limbs(*a)
             .wrapping_add(Ruint::from_limbs(*b))
@@ -57,11 +57,11 @@ pub(super) fn wrapping_add(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
 /// `a - b` modulo `2^256`
 #[inline(always)]
 pub(super) fn wrapping_sub(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
-    #[cfg(binbender_carry_ops)]
+    #[cfg(earthbender_carry_ops)]
     {
         limb_carry::wrapping_sub(*a, b)
     }
-    #[cfg(not(binbender_carry_ops))]
+    #[cfg(not(earthbender_carry_ops))]
     {
         Ruint::from_limbs(*a)
             .wrapping_sub(Ruint::from_limbs(*b))
@@ -78,7 +78,7 @@ pub(super) fn lt(a: &[u64; 4], b: &[u64; 4]) -> bool {
 /// Low four limbs of a × b. Each low half starts at i+j, each high half at i+j+1.
 #[inline(always)]
 pub(super) fn wrapping_mul(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
-    #[cfg(binbender_carry_ops)]
+    #[cfg(earthbender_carry_ops)]
     {
         let (z0, z1, z2, z3): (u64, u64, u64, u64);
         // SAFETY: register only. Each shifted row starts a fresh carry chain and
@@ -125,7 +125,7 @@ pub(super) fn wrapping_mul(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
         }
         [z0, z1, z2, z3]
     }
-    #[cfg(not(binbender_carry_ops))]
+    #[cfg(not(earthbender_carry_ops))]
     {
         Ruint::from_limbs(*a)
             .wrapping_mul(Ruint::from_limbs(*b))
@@ -140,13 +140,13 @@ pub(super) fn widening_mul_into(
     a: &[u64; 4],
     b: &[u64; 4],
 ) {
-    #[cfg(binbender_carry_ops)]
+    #[cfg(earthbender_carry_ops)]
     // SAFETY: the routine reads four limbs at each operand and writes all eight limbs of the
     // product, which is exclusively borrowed and so outside both operands
     unsafe {
         limb_carry::bp_limb_product4(product.as_mut_ptr().cast(), a.as_ptr(), b.as_ptr());
     }
-    #[cfg(not(binbender_carry_ops))]
+    #[cfg(not(earthbender_carry_ops))]
     {
         let wide: ruint::aliases::U512 = Ruint::from_limbs(*a).widening_mul(Ruint::from_limbs(*b));
         product.write(wide.into_limbs());
@@ -156,7 +156,7 @@ pub(super) fn widening_mul_into(
 /// The product of the two halves of `pair`, written over them, the low half first
 #[inline(always)]
 pub(super) fn widening_mul_in_place(pair: &mut [u64; 8]) {
-    #[cfg(binbender_carry_ops)]
+    #[cfg(earthbender_carry_ops)]
     // SAFETY: eight readable and writable limbs. The routine allows the product over its
     // factors when they are adjacent like this (see its declaration): it reads the second
     // factor whole before it writes anything, and a limb of the first before it writes the
@@ -165,7 +165,7 @@ pub(super) fn widening_mul_in_place(pair: &mut [u64; 8]) {
         let limbs = pair.as_mut_ptr();
         limb_carry::bp_limb_product4(limbs, limbs, limbs.add(4));
     }
-    #[cfg(not(binbender_carry_ops))]
+    #[cfg(not(earthbender_carry_ops))]
     {
         let a: [u64; 4] = core::array::from_fn(|i| pair[i]);
         let b: [u64; 4] = core::array::from_fn(|i| pair[4 + i]);

@@ -4,10 +4,10 @@
 
 mod conversions;
 
-#[cfg(all(feature = "binbender_carry_ops", not(target_arch = "riscv64")))]
+#[cfg(all(feature = "earthbender_carry_ops", not(target_arch = "riscv64")))]
 compile_error!(
-    "the `binbender_carry_ops` feature selects the carry-flag instructions of the RV64 machine \
-     of Binbender, which are not emulated: it builds for `riscv64` only"
+    "the `earthbender_carry_ops` feature selects the carry-flag instructions of the RV64 machine \
+     of Earthbender, which are not emulated: it builds for `riscv64` only"
 );
 
 pub use delegated_u256::byte_order;
@@ -16,8 +16,8 @@ pub use delegated_u256::byte_order;
 //
 // - `risc_v`: the integer of the bigint delegation (`delegated_u256`), for the guest of the
 //   Airbender machine only: `riscv32` with the `delegation` feature.
-// - `binbender`: limbs on the carry-flag instructions, for the guest of the RV64 machine of
-//   Binbender: `cfg(binbender_carry_ops)`, which the build script sets on `riscv64` with the
+// - `earthbender`: limbs on the carry-flag instructions, for the guest of the RV64 machine of
+//   Earthbender: `cfg(earthbender_carry_ops)`, which the build script sets on `riscv64` with the
 //   feature of that name.
 // - `naive`: `ruint`'s, everywhere else.
 //
@@ -26,7 +26,7 @@ pub use delegated_u256::byte_order;
 #[cfg(any(
     not(any(
         all(feature = "delegation", target_arch = "riscv32"),
-        binbender_carry_ops
+        earthbender_carry_ops
     )),
     test
 ))]
@@ -34,7 +34,7 @@ mod naive;
 
 #[cfg(not(any(
     all(feature = "delegation", target_arch = "riscv32"),
-    binbender_carry_ops
+    earthbender_carry_ops
 )))]
 pub use self::naive::U256;
 
@@ -44,11 +44,11 @@ mod risc_v;
 #[cfg(all(feature = "delegation", target_arch = "riscv32"))]
 pub use self::risc_v::U256;
 
-#[cfg(any(binbender_carry_ops, test))]
-mod binbender;
+#[cfg(any(earthbender_carry_ops, test))]
+mod earthbender;
 
-#[cfg(binbender_carry_ops)]
-pub use self::binbender::U256;
+#[cfg(earthbender_carry_ops)]
+pub use self::earthbender::U256;
 
 #[derive(Debug)]
 pub struct BitIteratorBE<Slice: AsRef<[u64]>> {

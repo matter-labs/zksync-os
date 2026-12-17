@@ -1,4 +1,4 @@
-//! The `U256` of the RV64 guest of Binbender: four little-endian 64-bit limbs.
+//! The `U256` of the RV64 guest of Earthbender: four little-endian 64-bit limbs.
 //!
 //! What the EVM does often is written on the limbs: sums, differences and comparisons are carry
 //! chains and the 512-bit product is a routine on them (`limbs`), and a big-endian word is read
@@ -6,7 +6,7 @@
 //! no unaligned access. The rest (division and exponentiation) is
 //! `ruint`'s on the same limbs.
 //!
-//! It is selected by `cfg(binbender_carry_ops)`. Nothing in the type itself is specific to that
+//! It is selected by `cfg(earthbender_carry_ops)`. Nothing in the type itself is specific to that
 //! machine, so it builds on a host too, where the tests hold it to the `ruint` one.
 
 use core::mem::MaybeUninit;
