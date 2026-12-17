@@ -1,0 +1,43 @@
+[package]
+name = "eth-advice-constructor"
+version = "0.0.0"
+edition = "2021"
+publish = false
+autobins = false
+
+[workspace]
+resolver = "2"
+
+[[bin]]
+name = "bp-advgen"
+path = "src/main.rs"
+
+[dependencies]
+libc = "=0.2.186"
+sha2 = "=0.10.9"
+alloy = { version = "2.4.1", default-features = false, features = ["full", "ssz"] }
+alloy-rlp = "0.3.13"
+alloy-rpc-types-debug = { version = "2", default-features = false }
+anyhow = "1"
+serde = { version = "1", features = ["derive", "std"] }
+serde_json = { version = "1", features = ["unbounded_depth"] }
+ruint = { version = "1.20", default-features = false }
+log = "0.4.22"
+# No `proving`: the RV64 guest has no bigint delegation, so the native run is its twin.
+crypto = { path = "../../../airbender-platform/crates/airbender-crypto", package = "airbender-crypto", default-features = false }
+zksync_os_interface = "0.1.3"
+zksync_os_tests_common = { path = "../../tests/common" }
+zk_ee = { path = "../../zk_ee" }
+basic_system = { path = "../../basic_system" }
+basic_bootloader = { path = "../../basic_bootloader", features = ["verify_intrinsic_native"] }
+forward_system = { path = "../../forward_system", features = ["eth_runner", "eth_stf", "no_print"] }
+oracle_provider = { path = "../../oracle_provider" }
+callable_oracles = { path = "../../callable_oracles" }
+
+[features]
+fusaka-bpo-2 = ["forward_system/fusaka-bpo-2"]
+
+[profile.bench-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
