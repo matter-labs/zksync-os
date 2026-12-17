@@ -68,8 +68,18 @@ impl<R: Resources, const USE_ADVICE: bool> SystemFunctionExt<R, Bn254PairingChec
             let success = if src.is_empty() {
                 true
             } else {
-                bn254_pairing_check_inner::<A, O>(num_pairs, src, allocator, oracle)
-                    .map_err(|_| interface_error!(Bn254PairingCheckInterfaceError::InvalidPoint))?
+                let mut oracle = oracle;
+                let result = if oracle
+                    .as_deref_mut()
+                    .is_some_and(|oracle| oracle.defer_bn254_pairing(src))
+                {
+                    let result = bn254_pairing_check_inner::<A, O>(num_pairs, src, allocator, None);
+                    oracle.unwrap().finish_bn254_pairing(result);
+                    result
+                } else {
+                    bn254_pairing_check_inner(num_pairs, src, allocator, oracle)
+                };
+                result.map_err(|_| interface_error!(Bn254PairingCheckInterfaceError::InvalidPoint))?
             };
 
             dst.try_extend(core::iter::repeat_n(0, 31).chain(core::iter::once(success as u8)))
@@ -78,6 +88,16 @@ impl<R: Resources, const USE_ADVICE: bool> SystemFunctionExt<R, Bn254PairingChec
             Ok(())
         })
     }
+}
+
+/// Run the hinted precompile for an input already admitted by the native caller.
+pub fn record_bn254_pairing<A: Allocator + Clone, O: IOOracle>(
+    input: &[u8],
+    allocator: A,
+    oracle: &mut O,
+) -> Result<bool, ()> {
+    assert!(!input.is_empty() && input.len().is_multiple_of(192));
+    bn254_pairing_check_inner(input.len() / 192, input, allocator, Some(oracle))
 }
 
 /// With an oracle, the field inversion of the final exponentiation comes from a checked hint.

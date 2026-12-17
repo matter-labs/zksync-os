@@ -1,4 +1,7 @@
 //! Native producer for the framed full-block advice pipe.
+//!
+//! `BP_RECOVERY_CPUS` accepts a comma-separated CPU list for signature witness workers.
+//! `BP_PAIRING_CPU` selects the worker CPU for deferred BN254 pairing advice.
 #![feature(allocator_api)]
 #![cfg_attr(target_arch = "x86_64", feature(portable_simd))]
 

@@ -52,6 +52,14 @@ use core::num::NonZeroU32;
 pub trait IOOracle: 'static + Sized + MemoryOracle {
     fn record_trie_index(&mut self, _index: usize) {}
 
+    /// Reserve the ordered advice for a BN254 pairing checked directly by the native STF.
+    fn defer_bn254_pairing(&mut self, _input: &[u8]) -> bool {
+        false
+    }
+
+    /// Check the deferred advice against the native result before publishing it.
+    fn finish_bn254_pairing(&mut self, _result: Result<bool, ()>) {}
+
     /// Iterator type that oracle returns for raw usize values
     type RawIterator<'a>: ExactSizeIterator<Item = usize>;
 

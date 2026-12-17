@@ -13,6 +13,7 @@ compile_error!("ReadWitnessSource host recording requires a 64-bit little-endian
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use zk_ee::oracle::memory_io::host::{NativeQuerierMemory, QuerierMemory};
 use zk_ee::oracle::memory_io::MemoryOracle;
 use zk_ee::oracle::query_ids::{DISCONNECT_ORACLE_QUERY_ID, UART_QUERY_ID};
@@ -637,13 +638,70 @@ impl NonDeterminismCSRSource for ZkEENonDeterminismSource {
 
 type PackedStream = Rc<RefCell<StreamSink>>;
 
+pub struct Bn254Advice {
+    pub result: Result<bool, ()>,
+    pub words: Vec<u64>,
+}
+
+type DeferBn254 = Box<dyn FnMut(&[u8]) -> Receiver<Bn254Advice>>;
+
+struct PendingBn254 {
+    answer: Receiver<Bn254Advice>,
+    expected: Option<Result<bool, ()>>,
+    suffix: Vec<u64>,
+}
+
 struct StreamSink {
     pending: Vec<u64>,
+    pairing: Option<PendingBn254>,
     publish: Box<dyn FnMut(&[u64])>,
     words: usize,
 }
 
 impl StreamSink {
+    fn append(&mut self, words: impl IntoIterator<Item = u64>) {
+        for word in words {
+            self.pending.push(word);
+            self.words += 1;
+            if self.pending.len() == 1024 {
+                self.flush();
+            }
+        }
+    }
+
+    fn drain_pairing(&mut self, wait: bool) {
+        let Some(pairing) = &self.pairing else {
+            return;
+        };
+        let expected = pairing.expected.expect("native pairing result");
+        let answer = if wait {
+            pairing.answer.recv().expect("pairing advice worker failed")
+        } else {
+            match pairing.answer.try_recv() {
+                Ok(answer) => answer,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => panic!("pairing advice worker failed"),
+            }
+        };
+        assert_eq!(answer.result, expected, "native and hinted pairing disagree");
+        let pairing = self.pairing.take().unwrap();
+        self.append(answer.words.into_iter().chain(pairing.suffix));
+    }
+
+    fn record(&mut self, mut words: impl Iterator<Item = u64>) {
+        self.drain_pairing(false);
+        if let Some(pairing) = &mut self.pairing {
+            const MAX_SUFFIX_WORDS: usize = 1 << 16;
+            let remaining = MAX_SUFFIX_WORDS - pairing.suffix.len();
+            pairing.suffix.extend(words.by_ref().take(remaining));
+            if pairing.suffix.len() < MAX_SUFFIX_WORDS {
+                return;
+            }
+            self.drain_pairing(true);
+        }
+        self.append(words);
+    }
+
     fn flush(&mut self) {
         if !self.pending.is_empty() {
             (self.publish)(&self.pending);
@@ -658,14 +716,7 @@ fn record_packed(
     words: impl IntoIterator<Item = u64>,
 ) {
     if let Some(stream) = stream {
-        let mut stream = stream.borrow_mut();
-        for word in words {
-            stream.pending.push(word);
-            stream.words += 1;
-            if stream.pending.len() == 1024 {
-                stream.flush();
-            }
-        }
+        stream.borrow_mut().record(words.into_iter());
         return;
     }
     packed.borrow_mut().extend(words);
@@ -682,6 +733,7 @@ pub struct ReadWitnessSource {
     packed_read_items: Rc<RefCell<Vec<u64>>>,
     query_word_offsets: Vec<(u32, usize)>,
     packed_stream: Option<PackedStream>,
+    defer_bn254: Option<DeferBn254>,
 }
 
 impl ReadWitnessSource {
@@ -695,6 +747,7 @@ impl ReadWitnessSource {
             packed_read_items: Rc::new(RefCell::new(vec![])),
             query_word_offsets: Vec::new(),
             packed_stream: None,
+            defer_bn254: None,
         }
     }
 
@@ -729,15 +782,23 @@ impl ReadWitnessSource {
         assert!(self.packed_read_items.borrow().is_empty());
         self.packed_stream = Some(Rc::new(RefCell::new(StreamSink {
             pending: Vec::with_capacity(1024),
+            pairing: None,
             publish,
             words: 0,
         })));
+    }
+
+    /// Defer BN254 advice while retaining its position in a live packed stream.
+    pub fn defer_packed_bn254(&mut self, defer: DeferBn254) {
+        assert!(self.packed_stream.is_some() && self.defer_bn254.is_none());
+        self.defer_bn254 = Some(defer);
     }
 
     /// Flush the last batch after the native STF succeeds.
     pub fn finish_packed_stream(&mut self) -> Option<usize> {
         self.packed_stream.take().map(|stream| {
             let mut stream = stream.borrow_mut();
+            stream.drain_pairing(true);
             stream.flush();
             stream.words
         })
@@ -776,6 +837,27 @@ impl NonDeterminismCSRSource for ReadWitnessSource {
 }
 
 impl IOOracle for ReadWitnessSource {
+    fn defer_bn254_pairing(&mut self, input: &[u8]) -> bool {
+        let Some(defer) = &mut self.defer_bn254 else {
+            return false;
+        };
+        let mut stream = self.packed_stream.as_ref().unwrap().borrow_mut();
+        stream.drain_pairing(true);
+        stream.pairing = Some(PendingBn254 {
+            answer: defer(input),
+            expected: None,
+            suffix: Vec::new(),
+        });
+        true
+    }
+
+    fn finish_bn254_pairing(&mut self, result: Result<bool, ()>) {
+        let mut stream = self.packed_stream.as_ref().unwrap().borrow_mut();
+        let pairing = stream.pairing.as_mut().expect("deferred pairing");
+        assert!(pairing.expected.replace(result).is_none());
+        stream.drain_pairing(false);
+    }
+
     fn record_trie_index(&mut self, index: usize) {
         if self.guest_reads_native_responses {
             self.packed([index as u64]);
@@ -942,6 +1024,8 @@ fn record_usize_as_u32_words(dst: &mut Vec<u32>, value: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
 
     const TEST_QUERY_ID: u32 = 0x1234_5678;
 

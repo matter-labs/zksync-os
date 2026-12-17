@@ -83,18 +83,33 @@ pub fn stage(
 }
 
 pub fn construct(mut input: Input, publish: AdvicePublisher) -> anyhow::Result<([u64; 8], usize)> {
-    let Some(RecoveryWork { cpus, txs }) = input.recovery.take() else {
-        return run(input, publish, None);
-    };
-    anyhow::ensure!(
-        !cpus.is_empty() && cpus.len() <= 8,
-        "one to eight recovery CPUs"
-    );
+    let recovery = input.recovery.take();
+    let pairing = std::env::var("BP_PAIRING_CPU").ok();
     std::thread::scope(|scope| {
+        let pairing = pairing.map(|cpu| {
+            let cpu = cpu.parse().expect("pairing CPU");
+            let (send, receive) = std::sync::mpsc::sync_channel::<PairingRequest>(1);
+            scope.spawn(move || {
+                pin_helper(cpu);
+                while let Ok((input, reply)) = receive.recv() {
+                    let answer = record_bn254(input);
+                    if reply.send(answer).is_err() {
+                        return;
+                    }
+                }
+            });
+            send
+        });
+        let Some(RecoveryWork { cpus, txs }) = &recovery else {
+            return run(input, publish, None, pairing);
+        };
+        anyhow::ensure!(
+            !cpus.is_empty() && cpus.len() <= 8,
+            "one to eight recovery CPUs"
+        );
         let (send, receive) = std::sync::mpsc::channel();
         let stride = cpus.len();
-        for (index, cpu) in cpus.into_iter().enumerate() {
-            let txs = &txs;
+        for (index, &cpu) in cpus.iter().enumerate() {
             let send = send.clone();
             scope.spawn(move || {
                 pin_helper(cpu);
@@ -126,7 +141,7 @@ pub fn construct(mut input: Input, publish: AdvicePublisher) -> anyhow::Result<(
             });
         }
         drop(send);
-        run(input, publish, Some(receive))
+        run(input, publish, Some(receive), pairing)
     })
 }
 
@@ -147,10 +162,28 @@ fn pin_helper(cpu: usize) {
     );
 }
 
+type PairingRequest = (
+    Vec<u8>,
+    std::sync::mpsc::Sender<oracle_provider::Bn254Advice>,
+);
+
+fn record_bn254(input: Vec<u8>) -> oracle_provider::Bn254Advice {
+    use basic_system::system_functions::bn254_pairing_check::record_bn254_pairing;
+    use oracle_provider::ZkEENonDeterminismSource;
+
+    let mut oracle = ZkEENonDeterminismSource::new(RunMode::NativeRunSavingForRiscV);
+    oracle.add_external_processor(callable_oracles::field_hints::NativeFieldOpsQuery);
+    let mut source = ReadWitnessSource::new_for_native_layout_guest(oracle);
+    let result = record_bn254_pairing(&input, std::alloc::Global, &mut source);
+    let words = std::mem::take(&mut *source.get_packed_read_items().borrow_mut());
+    oracle_provider::Bn254Advice { result, words }
+}
+
 fn run(
     input: Input,
     publish: AdvicePublisher,
     recoveries: Option<std::sync::mpsc::Receiver<PreparedRecovery>>,
+    pairing: Option<std::sync::mpsc::SyncSender<PairingRequest>>,
 ) -> anyhow::Result<([u64; 8], usize)> {
     let Input {
         recovery: _,
@@ -170,6 +203,15 @@ fn run(
     );
     let mut source = ReadWitnessSource::new_for_native_layout_guest(oracle);
     source.stream_packed_words(publish);
+    if let Some(pairing) = pairing {
+        source.defer_packed_bn254(Box::new(move |input| {
+            let (reply, answer) = std::sync::mpsc::channel();
+            pairing
+                .send((input.to_vec(), reply))
+                .expect("pairing advice worker");
+            answer
+        }));
+    }
     let chain_config = ChainConfig::read_from_oracle(&mut source).expect("native chain config");
     let mut keeper: ForwardRunningResultKeeper<_, PectraForkHeader> =
         ForwardRunningResultKeeper::new(NoopTxCallback);
@@ -205,4 +247,68 @@ fn run(
     });
     let count = source.finish_packed_stream().expect("native advice sink");
     Ok((outputs, count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oracle_provider::{Bn254Advice, ZkEENonDeterminismSource};
+    use std::{cell::RefCell, rc::Rc};
+    use zk_ee::oracle::IOOracle;
+
+    #[test]
+    fn deferred_pairing_preserves_batched_advice_order() {
+        let oracle = ZkEENonDeterminismSource::new(RunMode::NativeRunSavingForRiscV);
+        let mut source = ReadWitnessSource::new_for_native_layout_guest(oracle);
+        let frames = Rc::new(RefCell::new(Vec::new()));
+        source.stream_packed_words(Box::new({
+            let frames = frames.clone();
+            move |words| frames.borrow_mut().push(words.to_vec())
+        }));
+        let (reply, answer) = std::sync::mpsc::channel();
+        let mut answer = Some(answer);
+        source.defer_packed_bn254(Box::new(move |input| {
+            assert_eq!(input, [7; 192]);
+            answer.take().unwrap()
+        }));
+        for _ in 0..1023 {
+            source.record_trie_index(1);
+        }
+        assert!(source.defer_bn254_pairing(&[7; 192]));
+        source.finish_bn254_pairing(Ok(true));
+        source.record_trie_index(4);
+        source.record_trie_index(5);
+        assert!(frames.borrow().is_empty());
+        reply
+            .send(Bn254Advice {
+                result: Ok(true),
+                words: vec![2, 3],
+            })
+            .unwrap();
+        source.record_trie_index(6);
+        assert_eq!(source.finish_packed_stream(), Some(1028));
+        let frames = frames.borrow();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], [vec![1; 1023], vec![2]].concat());
+        assert_eq!(frames[1], [3, 4, 5, 6]);
+    }
+
+    #[test]
+    #[should_panic(expected = "native and hinted pairing disagree")]
+    fn deferred_pairing_rejects_a_mismatched_result() {
+        let oracle = ZkEENonDeterminismSource::new(RunMode::NativeRunSavingForRiscV);
+        let mut source = ReadWitnessSource::new_for_native_layout_guest(oracle);
+        source.stream_packed_words(Box::new(|_| panic!("published mismatched advice")));
+        let (reply, answer) = std::sync::mpsc::channel();
+        let mut answer = Some(answer);
+        source.defer_packed_bn254(Box::new(move |_| answer.take().unwrap()));
+        assert!(source.defer_bn254_pairing(&[7; 192]));
+        reply
+            .send(Bn254Advice {
+                result: Ok(false),
+                words: vec![2, 3],
+            })
+            .unwrap();
+        source.finish_bn254_pairing(Ok(true));
+    }
 }
