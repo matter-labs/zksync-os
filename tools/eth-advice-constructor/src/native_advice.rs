@@ -13,7 +13,7 @@ use forward_system::{
     run::{result_keeper::ForwardRunningResultKeeper, test_impl::NoopTxCallback},
     system::system_types::ethereum::EthereumStorageSystemTypesWithPostOps,
 };
-use oracle_provider::{ReadWitnessSource, RunMode};
+use oracle_provider::{Bn254Advice, ReadWitnessSource, RunMode};
 use serde::Deserialize;
 use zk_ee::system::{
     metadata::chain_config::ChainConfig, tracer::NopTracer, validator::NopTxValidator,
@@ -92,8 +92,8 @@ pub fn construct(mut input: Input, publish: AdvicePublisher) -> anyhow::Result<(
             scope.spawn(move || {
                 pin_helper(cpu);
                 while let Ok((input, reply)) = receive.recv() {
-                    let answer = record_bn254(input);
-                    if reply.send(answer).is_err() {
+                    let result = record_bn254(input, reply.clone());
+                    if reply.send(Bn254Advice::Finished(result)).is_err() {
                         return;
                     }
                 }
@@ -162,21 +162,22 @@ fn pin_helper(cpu: usize) {
     );
 }
 
-type PairingRequest = (
-    Vec<u8>,
-    std::sync::mpsc::Sender<oracle_provider::Bn254Advice>,
-);
+type PairingRequest = (Vec<u8>, std::sync::mpsc::SyncSender<Bn254Advice>);
 
-fn record_bn254(input: Vec<u8>) -> oracle_provider::Bn254Advice {
+fn record_bn254(
+    input: Vec<u8>,
+    reply: std::sync::mpsc::SyncSender<Bn254Advice>,
+) -> Result<bool, ()> {
     use basic_system::system_functions::bn254_pairing_check::record_bn254_pairing;
     use oracle_provider::ZkEENonDeterminismSource;
 
     let mut oracle = ZkEENonDeterminismSource::new(RunMode::NativeRunSavingForRiscV);
     oracle.add_external_processor(callable_oracles::field_hints::NativeFieldOpsQuery);
     let mut source = ReadWitnessSource::new_for_native_layout_guest(oracle);
+    source.stream_packed_pairing(reply);
     let result = record_bn254_pairing(&input, std::alloc::Global, &mut source);
-    let words = std::mem::take(&mut *source.get_packed_read_items().borrow_mut());
-    oracle_provider::Bn254Advice { result, words }
+    source.finish_packed_stream();
+    result
 }
 
 fn run(
@@ -205,7 +206,7 @@ fn run(
     source.stream_packed_words(publish);
     if let Some(pairing) = pairing {
         source.defer_packed_bn254(Box::new(move |input| {
-            let (reply, answer) = std::sync::mpsc::channel();
+            let (reply, answer) = std::sync::mpsc::sync_channel(4);
             pairing
                 .send((input.to_vec(), reply))
                 .expect("pairing advice worker");
@@ -252,9 +253,9 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oracle_provider::{Bn254Advice, ZkEENonDeterminismSource};
+    use oracle_provider::ZkEENonDeterminismSource;
     use std::{cell::RefCell, rc::Rc};
-    use zk_ee::oracle::IOOracle;
+    use zk_ee::oracle::{memory_io::MemoryOracle, IOOracle};
 
     #[test]
     fn deferred_pairing_preserves_batched_advice_order() {
@@ -279,18 +280,35 @@ mod tests {
         source.record_trie_index(4);
         source.record_trie_index(5);
         assert!(frames.borrow().is_empty());
-        reply
-            .send(Bn254Advice {
-                result: Ok(true),
-                words: vec![2, 3],
-            })
-            .unwrap();
+        reply.send(Bn254Advice::Words(vec![2])).unwrap();
         source.record_trie_index(6);
+        assert_eq!(
+            *frames.borrow(),
+            [vec![1; 1023].into_iter().chain([2]).collect::<Vec<_>>()]
+        );
+        reply.send(Bn254Advice::Words(vec![3])).unwrap();
+        reply.send(Bn254Advice::Finished(Ok(true))).unwrap();
         assert_eq!(source.finish_packed_stream(), Some(1028));
         let frames = frames.borrow();
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0], [vec![1; 1023], vec![2]].concat());
         assert_eq!(frames[1], [3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn pairing_worker_emits_partial_batch_at_query_end() {
+        let oracle = ZkEENonDeterminismSource::new(RunMode::NativeRunSavingForRiscV);
+        let mut source = ReadWitnessSource::new_for_native_layout_guest(oracle);
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        source.stream_packed_pairing(reply);
+        source.record_trie_index(42);
+        assert!(answer.try_recv().is_err());
+        source.finish_query().unwrap();
+        let Bn254Advice::Words(words) = answer.try_recv().unwrap() else {
+            panic!("expected pairing words");
+        };
+        assert_eq!(words, [42]);
+        assert_eq!(source.finish_packed_stream(), Some(1));
     }
 
     #[test]
@@ -303,12 +321,8 @@ mod tests {
         let mut answer = Some(answer);
         source.defer_packed_bn254(Box::new(move |_| answer.take().unwrap()));
         assert!(source.defer_bn254_pairing(&[7; 192]));
-        reply
-            .send(Bn254Advice {
-                result: Ok(false),
-                words: vec![2, 3],
-            })
-            .unwrap();
+        reply.send(Bn254Advice::Words(vec![2, 3])).unwrap();
+        reply.send(Bn254Advice::Finished(Ok(false))).unwrap();
         source.finish_bn254_pairing(Ok(true));
     }
 }

@@ -638,9 +638,9 @@ impl NonDeterminismCSRSource for ZkEENonDeterminismSource {
 
 type PackedStream = Rc<RefCell<StreamSink>>;
 
-pub struct Bn254Advice {
-    pub result: Result<bool, ()>,
-    pub words: Vec<u64>,
+pub enum Bn254Advice {
+    Words(Vec<u64>),
+    Finished(Result<bool, ()>),
 }
 
 type DeferBn254 = Box<dyn FnMut(&[u8]) -> Receiver<Bn254Advice>>;
@@ -670,22 +670,31 @@ impl StreamSink {
     }
 
     fn drain_pairing(&mut self, wait: bool) {
-        let Some(pairing) = &self.pairing else {
-            return;
-        };
-        let expected = pairing.expected.expect("native pairing result");
-        let answer = if wait {
-            pairing.answer.recv().expect("pairing advice worker failed")
-        } else {
-            match pairing.answer.try_recv() {
-                Ok(answer) => answer,
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => panic!("pairing advice worker failed"),
+        while let Some(pairing) = &self.pairing {
+            let answer = if wait {
+                pairing.answer.recv().expect("pairing advice worker failed")
+            } else {
+                match pairing.answer.try_recv() {
+                    Ok(answer) => answer,
+                    Err(TryRecvError::Empty) => return,
+                    Err(TryRecvError::Disconnected) => panic!("pairing advice worker failed"),
+                }
+            };
+            match answer {
+                // The worker can release the prefix now. Completion must agree before the
+                // suffix can be released or the stream sealed.
+                Bn254Advice::Words(words) => self.append(words),
+                Bn254Advice::Finished(result) => {
+                    let pairing = self.pairing.take().unwrap();
+                    assert_eq!(
+                        result,
+                        pairing.expected.expect("native pairing result"),
+                        "native and hinted pairing disagree"
+                    );
+                    self.append(pairing.suffix);
+                }
             }
-        };
-        assert_eq!(answer.result, expected, "native and hinted pairing disagree");
-        let pairing = self.pairing.take().unwrap();
-        self.append(answer.words.into_iter().chain(pairing.suffix));
+        }
     }
 
     fn record(&mut self, mut words: impl Iterator<Item = u64>) {
@@ -733,6 +742,7 @@ pub struct ReadWitnessSource {
     packed_read_items: Rc<RefCell<Vec<u64>>>,
     query_word_offsets: Vec<(u32, usize)>,
     packed_stream: Option<PackedStream>,
+    flush_on_query: bool,
     defer_bn254: Option<DeferBn254>,
 }
 
@@ -747,6 +757,7 @@ impl ReadWitnessSource {
             packed_read_items: Rc::new(RefCell::new(vec![])),
             query_word_offsets: Vec::new(),
             packed_stream: None,
+            flush_on_query: false,
             defer_bn254: None,
         }
     }
@@ -788,6 +799,15 @@ impl ReadWitnessSource {
         })));
     }
 
+    /// Produce the words for one deferred pairing. Flush each query's partial batch
+    /// before the next query so a slow hint cannot delay completed replies.
+    pub fn stream_packed_pairing(&mut self, reply: std::sync::mpsc::SyncSender<Bn254Advice>) {
+        self.stream_packed_words(Box::new(move |words| {
+            let _ = reply.send(Bn254Advice::Words(words.to_vec()));
+        }));
+        self.flush_on_query = true;
+    }
+
     /// Defer BN254 advice while retaining its position in a live packed stream.
     pub fn defer_packed_bn254(&mut self, defer: DeferBn254) {
         assert!(self.packed_stream.is_some() && self.defer_bn254.is_none());
@@ -796,6 +816,7 @@ impl ReadWitnessSource {
 
     /// Flush the last batch after the native STF succeeds.
     pub fn finish_packed_stream(&mut self) -> Option<usize> {
+        self.flush_on_query = false;
         self.packed_stream.take().map(|stream| {
             let mut stream = stream.borrow_mut();
             stream.drain_pairing(true);
@@ -1000,7 +1021,11 @@ impl MemoryOracle for ReadWitnessSource {
     }
 
     fn finish_query(&mut self) -> Result<(), InternalError> {
-        self.original_source.finish_query()
+        self.original_source.finish_query()?;
+        if self.flush_on_query {
+            self.packed_stream.as_ref().unwrap().borrow_mut().flush();
+        }
+        Ok(())
     }
 }
 
