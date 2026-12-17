@@ -170,12 +170,18 @@ j 32f
 57:
     remaining {t}, 2, 69f
     lbu {z}, 2({ip})
+    addi {y}, {z}, -0x51
+    sltiu {t}, {y}, 2
+    bnez {t}, 90f
+    bgez {y}, 89f
     li {y}, 1
     beq {y}, {z}, 68f
     li {y}, 0x1b
     beq {y}, {z}, 74f
     li {y}, 0x1c
     beq {y}, {z}, 75f
+    j 69f
+89:
     addi {y}, {z}, -129
     sltiu {t}, {y}, 15
     beqz {t}, 69f
@@ -210,6 +216,22 @@ j 32f
     sd {z}, \i({top})
     .endr
     advance 3
+90: // PUSH1, MLOAD or MSTORE
+    // PUSH1 has room. Leave growth and underflow to individual steps.
+    bgeu {x}, {covered}, 69f
+    beqz {y}, 91f
+    beq {top}, {bottom}, 69f
+    fee 6,320
+    add {x}, {heap}, {x}
+    addi {top}, {top}, 32
+    addi {ip}, {ip}, 2
+    j 92f
+91:
+    fee 6,320
+    add {x}, {heap}, {x}
+    addi {top}, {top}, 32
+    li {w}, 3
+    j 66f
 69:
     fee 3,50
     store_u64 {x}
@@ -595,6 +617,22 @@ j 32f
     add {ip}, {ip}, {w}
     j 31b
 79:
+    andi {t}, {x}, 3
+    bnez {t}, 87f
+    .option push
+    .option arch, +zbkb
+    .irp i,0,8,16,24
+    lwu {y}, \i({x})
+    lwu {z}, (\i+4)({x})
+    slli {z}, {z}, 32
+    or {y}, {y}, {z}
+    rev8 {y}, {y}
+    sd {y}, (-8-\i)({top})
+    .endr
+    .option pop
+    add {ip}, {ip}, {w}
+    j 31b
+87:
 .macro read_word i
     lbu {y}, \i({x})
     .irp j,1,2,3,4,5,6,7
@@ -617,6 +655,7 @@ j 32f
     need 2
     heap_word
     fee 3,250
+92:
     andi {t}, {x}, 7
     bnez {t}, 80f
     .option push
@@ -630,6 +669,21 @@ j 32f
     addi {top}, {top}, -64
     advance
 80:
+    andi {t}, {x}, 3
+    bnez {t}, 88f
+    .option push
+    .option arch, +zbkb
+    .irp i,0,8,16,24
+    ld {y}, (-40-\i)({top})
+    rev8 {y}, {y}
+    sw {y}, \i({x})
+    srli {y}, {y}, 32
+    sw {y}, (\i+4)({x})
+    .endr
+    .option pop
+    addi {top}, {top}, -64
+    advance
+88:
     .irp i,0,8,16,24
     ld {y}, (-40-\i)({top})
     sb {y}, (\i+7)({x})

@@ -149,6 +149,14 @@ mod tests {
                 2 * VERYLOW,
                 PUSH_NATIVE_COSTS[1] + ADD_NATIVE_COST + STEP_NATIVE_COST,
             ),
+            (
+                2 * VERYLOW,
+                PUSH_NATIVE_COSTS[1] + MSTORE_NATIVE_COST + STEP_NATIVE_COST,
+            ),
+            (
+                2 * VERYLOW,
+                PUSH_NATIVE_COSTS[1] + MLOAD_NATIVE_COST + STEP_NATIVE_COST,
+            ),
             (VERYLOW, PUSH_NATIVE_COSTS[1]),
             (
                 2 * VERYLOW,
