@@ -130,15 +130,12 @@ pub fn ecrecover_inner<O: IOOracle>(
     #[cfg(all(feature = "rv64-recovery-witness", target_arch = "riscv64"))]
     if let Some(oracle) = oracle.as_deref_mut() {
         if !recovery_id.is_x_reduced() {
-            let mut request = [0u64; 13];
-            for (dst, src) in request[..12].chunks_exact_mut(4).zip([digest, r, s]) {
-                for (word, bytes) in dst.iter_mut().zip(src.as_chunks::<8>().0) {
-                    *word = u64::from_le_bytes(*bytes);
-                }
-            }
-            request[12] = u64::from(rec_id);
+            let request = recovery_request(digest, r, s, rec_id);
             let words = oracle
-                .raw_query(zk_ee::oracle::query_ids::RECOVERY_WITNESS_QUERY_ID, &request)
+                .raw_query(
+                    zk_ee::oracle::query_ids::RECOVERY_WITNESS_QUERY_ID,
+                    &request,
+                )
                 .expect("recovery witness framing");
             // Empty requests ordinary recovery. A malformed witness must
             // abort proving, never turn a valid signature into a failure.
@@ -156,12 +153,33 @@ pub fn ecrecover_inner<O: IOOracle>(
     }
 
     let res = match oracle {
-        Some(oracle) => crypto::secp256k1::recover_with_hooks(
-            &message,
-            &signature,
-            &recovery_id,
-            &mut Secp256k1HooksWithOracle::new(oracle),
-        ),
+        Some(oracle) => {
+            let recover = |oracle: &mut O| {
+                crypto::secp256k1::recover_with_hooks(
+                    &message,
+                    &signature,
+                    &recovery_id,
+                    &mut Secp256k1HooksWithOracle::new(oracle),
+                )
+            };
+            #[cfg(all(
+                feature = "rv64-recovery-witness",
+                not(target_arch = "riscv64"),
+                target_pointer_width = "64"
+            ))]
+            let result = if recovery_id.is_x_reduced() {
+                recover(oracle)
+            } else {
+                oracle.record_recovery(recovery_request(digest, r, s, rec_id), recover)
+            };
+            #[cfg(not(all(
+                feature = "rv64-recovery-witness",
+                not(target_arch = "riscv64"),
+                target_pointer_width = "64"
+            )))]
+            let result = recover(oracle);
+            result
+        }
         None => crypto::secp256k1::recover(&message, &signature, &recovery_id),
     };
 
@@ -173,6 +191,19 @@ pub fn ecrecover_inner<O: IOOracle>(
     let encoded = pk.to_encoded_point(false);
 
     Ok(encoded)
+}
+
+/// Encode the original digest and both scalars in the RV64 query's word order.
+#[cfg(all(feature = "rv64-recovery-witness", target_pointer_width = "64"))]
+pub fn recovery_request(digest: &[u8; 32], r: &[u8; 32], s: &[u8; 32], id: u8) -> [u64; 13] {
+    let mut request = [0; 13];
+    for (dst, src) in request[..12].chunks_exact_mut(4).zip([digest, r, s]) {
+        for (word, bytes) in dst.iter_mut().zip(src.as_chunks::<8>().0) {
+            *word = u64::from_le_bytes(*bytes);
+        }
+    }
+    request[12] = u64::from(id);
+    request
 }
 
 #[cfg(test)]

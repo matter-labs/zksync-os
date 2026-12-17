@@ -3755,6 +3755,7 @@ version = "0.1.0"
 dependencies = [
  "airbender-crypto",
  "alloy",
+ "anyhow",
  "basic_bootloader",
  "basic_system",
  "bincode 1.3.3",
@@ -3768,6 +3769,8 @@ dependencies = [
  "paste",
  "ruint",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "strum_macros",
  "system_hooks",
  "tempfile",
