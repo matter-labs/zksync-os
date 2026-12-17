@@ -188,12 +188,27 @@ mod tests {
             ),
             (HIGH, JUMPI_NATIVE_COST),
             (VERYLOW, ADD_NATIVE_COST),
+            (
+                2 * VERYLOW + HIGH,
+                ISZERO_NATIVE_COST
+                    + PUSH_NATIVE_COSTS[2]
+                    + JUMPI_NATIVE_COST
+                    + 2 * STEP_NATIVE_COST,
+            ),
             (VERYLOW, ISZERO_NATIVE_COST),
             (VERYLOW, EQ_NATIVE_COST),
             (VERYLOW, LT_NATIVE_COST),
             (VERYLOW, AND_NATIVE_COST),
             (VERYLOW, NOT_NATIVE_COST),
             (VERYLOW, SUB_NATIVE_COST),
+            (
+                2 * VERYLOW,
+                PUSH_NATIVE_COSTS[4] + EQ_NATIVE_COST + STEP_NATIVE_COST,
+            ),
+            (
+                2 * VERYLOW,
+                PUSH_NATIVE_COSTS[4] + GT_NATIVE_COST + STEP_NATIVE_COST,
+            ),
             (VERYLOW, PUSH_NATIVE_COSTS[4]),
             (VERYLOW, MLOAD_NATIVE_COST),
             (VERYLOW, PUSH_NATIVE_COSTS[32]),

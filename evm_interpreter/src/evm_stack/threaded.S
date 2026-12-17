@@ -374,7 +374,6 @@ j 32f
 
 44: // ISZERO
     beq {top}, {bottom}, 99f
-    fee 3,50
     ld {x}, -32({top})
     ld {y}, -24({top})
     ld {z}, -16({top})
@@ -382,6 +381,31 @@ j 32f
     or {x}, {x}, {y}
     or {z}, {z}, {w}
     or {x}, {x}, {z}
+    lookahead {t}, 4, 81f
+    lbu {y}, 1({ip})
+    li {t}, 0x61
+    bne {y}, {t}, 81f
+    lbu {y}, 4({ip})
+    li {t}, 0x57
+    bne {y}, {t}, 81f
+    bgeu {top}, {cap}, 81f
+    // ISZERO, PUSH2, JUMPI consume the whole gas reserve. On a
+    // taken branch leave JUMPDEST to the next dispatch.
+    addi {w}, {ip}, 5
+    bnez {x}, 82f
+    lbu {x}, 2({ip})
+    lbu {y}, 3({ip})
+    slli {x}, {x}, 8
+    or {x}, {x}, {y}
+    landing
+    mv {w}, {x}
+82:
+    fee 16,250
+    addi {top}, {top}, -32
+    mv {ip}, {w}
+    j 31b
+81:
+    fee 3,50
     seqz {x}, {x}
     addi {top}, {top}, -32
     store_u64 {x}
@@ -466,13 +490,46 @@ j 32f
 61: // PUSH4
     bgeu {top}, {cap}, 99f
     lookahead {t}, 4, 99f
-    fee 3,60
     lbu {x}, 1({ip})
     .irp i,2,3,4
     lbu {y}, \i({ip})
     slli {x}, {x}, 8
     or {x}, {x}, {y}
     .endr
+    remaining {t}, 5, 83f
+    lbu {z}, 5({ip})
+    li {y}, 0x14
+    beq {y}, {z}, 84f
+    li {y}, 0x11
+    bne {y}, {z}, 83f
+84:
+    // PUSH4, EQ or GT. The immediate is the first operand. A
+    // nonzero high limb on the other operand makes both tests false.
+    beq {top}, {bottom}, 83f
+    ld {t}, -32({top})
+    ld {w}, -24({top})
+    ld {y}, -16({top})
+    or {w}, {w}, {y}
+    ld {y}, -8({top})
+    or {w}, {w}, {y}
+    andi {z}, {z}, 1
+    bnez {z}, 85f
+    fee 6,140
+    xor {x}, {x}, {t}
+    or {x}, {x}, {w}
+    seqz {x}, {x}
+    j 86f
+85:
+    fee 6,160
+    sltu {x}, {t}, {x}
+    seqz {w}, {w}
+    and {x}, {x}, {w}
+86:
+    addi {top}, {top}, -32
+    store_u64 {x}
+    advance 6
+83:
+    fee 3,60
     store_u64 {x}
     advance 5
 
