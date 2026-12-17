@@ -77,7 +77,7 @@ dependencies = [
 [[package]]
 name = "airbender-codec"
 version = "0.2.4"
-source = "git+https://github.com/matter-labs/airbender-platform?rev=5f182dde175fc626fa99afecab5c85dadb529bf1#5f182dde175fc626fa99afecab5c85dadb529bf1"
+source = "git+https://github.com/matter-labs/airbender-platform?rev=dcd8f9b4322211dd0657c6a8af6b736c324cd4d2#dcd8f9b4322211dd0657c6a8af6b736c324cd4d2"
 dependencies = [
  "airbender-core",
  "bincode 2.0.1",
@@ -87,7 +87,7 @@ dependencies = [
 [[package]]
 name = "airbender-core"
 version = "0.2.4"
-source = "git+https://github.com/matter-labs/airbender-platform?rev=5f182dde175fc626fa99afecab5c85dadb529bf1#5f182dde175fc626fa99afecab5c85dadb529bf1"
+source = "git+https://github.com/matter-labs/airbender-platform?rev=dcd8f9b4322211dd0657c6a8af6b736c324cd4d2#dcd8f9b4322211dd0657c6a8af6b736c324cd4d2"
 dependencies = [
  "serde",
  "thiserror 2.0.18",
@@ -97,7 +97,7 @@ dependencies = [
 [[package]]
 name = "airbender-crypto"
 version = "0.2.4"
-source = "git+https://github.com/matter-labs/airbender-platform?rev=5f182dde175fc626fa99afecab5c85dadb529bf1#5f182dde175fc626fa99afecab5c85dadb529bf1"
+source = "git+https://github.com/matter-labs/airbender-platform?rev=dcd8f9b4322211dd0657c6a8af6b736c324cd4d2#dcd8f9b4322211dd0657c6a8af6b736c324cd4d2"
 dependencies = [
  "ark-bls12-381 0.5.0",
  "ark-bn254 0.5.0",
@@ -127,7 +127,7 @@ dependencies = [
 [[package]]
 name = "airbender-host"
 version = "0.2.4"
-source = "git+https://github.com/matter-labs/airbender-platform?rev=5f182dde175fc626fa99afecab5c85dadb529bf1#5f182dde175fc626fa99afecab5c85dadb529bf1"
+source = "git+https://github.com/matter-labs/airbender-platform?rev=dcd8f9b4322211dd0657c6a8af6b736c324cd4d2#dcd8f9b4322211dd0657c6a8af6b736c324cd4d2"
 dependencies = [
  "airbender-codec",
  "airbender-core",
