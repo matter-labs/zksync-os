@@ -524,6 +524,20 @@ j 32f
     j 67f
 
 66:
+    // The full word is in bounds. Only use wide accesses at aligned addresses.
+    andi {t}, {x}, 7
+    bnez {t}, 79f
+    .option push
+    .option arch, +zbkb
+    .irp i,0,8,16,24
+    ld {y}, \i({x})
+    rev8 {y}, {y}
+    sd {y}, (-8-\i)({top})
+    .endr
+    .option pop
+    add {ip}, {ip}, {w}
+    j 31b
+79:
 .macro read_word i
     lbu {y}, \i({x})
     .irp j,1,2,3,4,5,6,7
@@ -546,6 +560,19 @@ j 32f
     need 2
     heap_word
     fee 3,250
+    andi {t}, {x}, 7
+    bnez {t}, 80f
+    .option push
+    .option arch, +zbkb
+    .irp i,0,8,16,24
+    ld {y}, (-40-\i)({top})
+    rev8 {y}, {y}
+    sd {y}, \i({x})
+    .endr
+    .option pop
+    addi {top}, {top}, -64
+    advance
+80:
     .irp i,0,8,16,24
     ld {y}, (-40-\i)({top})
     sb {y}, (\i+7)({x})
