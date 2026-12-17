@@ -84,29 +84,34 @@ pub fn stage(
 
 pub fn construct(mut input: Input, publish: AdvicePublisher) -> anyhow::Result<([u64; 8], usize)> {
     let recovery = input.recovery.take();
-    let pairing = std::env::var("BP_PAIRING_CPU").ok();
+    if let Some(work) = &recovery {
+        anyhow::ensure!(
+            !work.cpus.is_empty() && work.cpus.len() <= 8,
+            "one to eight advice worker CPUs"
+        );
+    }
+    let pairing_cpu = recovery.as_ref().and_then(|work| work.cpus.last()).copied();
     std::thread::scope(|scope| {
-        let pairing = pairing.map(|cpu| {
-            let cpu = cpu.parse().expect("pairing CPU");
-            let (send, receive) = std::sync::mpsc::sync_channel::<PairingRequest>(1);
-            scope.spawn(move || {
+        let (pairing, requests) = std::sync::mpsc::sync_channel::<PairingRequest>(1);
+        scope.spawn(move || {
+            if let Some(cpu) = pairing_cpu {
                 pin_helper(cpu);
-                while let Ok((input, reply)) = receive.recv() {
-                    let result = record_bn254(input, reply.clone());
-                    if reply.send(Bn254Advice::Finished(result)).is_err() {
-                        return;
-                    }
+            }
+            while let Ok((input, reply)) = requests.recv() {
+                let result = record_bn254(input, reply.clone());
+                if reply.send(Bn254Advice::Finished(result)).is_err() {
+                    return;
                 }
-            });
-            send
+            }
         });
         let Some(RecoveryWork { cpus, txs }) = &recovery else {
             return run(input, publish, None, pairing);
         };
-        anyhow::ensure!(
-            !cpus.is_empty() && cpus.len() <= 8,
-            "one to eight recovery CPUs"
-        );
+        let cpus = if cpus.len() > 1 {
+            &cpus[..cpus.len() - 1]
+        } else {
+            cpus
+        };
         let (send, receive) = std::sync::mpsc::channel();
         let stride = cpus.len();
         for (index, &cpu) in cpus.iter().enumerate() {
@@ -157,7 +162,7 @@ fn pin_helper(cpu: usize) {
     assert_eq!(
         result,
         0,
-        "pin recovery worker: {}",
+        "pin advice worker to CPU {cpu}: {}",
         std::io::Error::last_os_error()
     );
 }
@@ -184,7 +189,7 @@ fn run(
     input: Input,
     publish: AdvicePublisher,
     recoveries: Option<std::sync::mpsc::Receiver<PreparedRecovery>>,
-    pairing: Option<std::sync::mpsc::SyncSender<PairingRequest>>,
+    pairing: std::sync::mpsc::SyncSender<PairingRequest>,
 ) -> anyhow::Result<([u64; 8], usize)> {
     let Input {
         recovery: _,
@@ -204,15 +209,13 @@ fn run(
     );
     let mut source = ReadWitnessSource::new_for_native_layout_guest(oracle);
     source.stream_packed_words(publish);
-    if let Some(pairing) = pairing {
-        source.defer_packed_bn254(Box::new(move |input| {
-            let (reply, answer) = std::sync::mpsc::sync_channel(4);
-            pairing
-                .send((input.to_vec(), reply))
-                .expect("pairing advice worker");
-            answer
-        }));
-    }
+    source.defer_packed_bn254(Box::new(move |input| {
+        let (reply, answer) = std::sync::mpsc::sync_channel(4);
+        pairing
+            .send((input.to_vec(), reply))
+            .expect("pairing advice worker");
+        answer
+    }));
     let chain_config = ChainConfig::read_from_oracle(&mut source).expect("native chain config");
     let mut keeper: ForwardRunningResultKeeper<_, PectraForkHeader> =
         ForwardRunningResultKeeper::new(NoopTxCallback);
