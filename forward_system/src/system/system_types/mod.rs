@@ -188,7 +188,8 @@ pub type CallSimulationSystem = ForwardSystemTypes<ZkEENonDeterminismSource, fal
 
 /// Prover input system
 pub type ProverInputSystem = ForwardSystemTypes<oracle_provider::ReadWitnessSource, true>;
-pub type BatchProverInputSystem = BatchProverInputSystemTypes<oracle_provider::ReadWitnessSource>;
+pub type BatchProverInputSystem<O = oracle_provider::ReadWitnessSource> =
+    BatchProverInputSystemTypes<O>;
 
 /// Bootloader for forward execution using ZK transaction flow (EOA only)
 pub type ForwardBootloader =
@@ -201,5 +202,5 @@ pub type CallSimulationBootloader =
 /// Bootloader for prover input generation with ZK transaction flow (EOA only)
 pub type ProverInputBootloader =
     BasicBootloader<ProverInputSystem, ZkTransactionFlowOnlyEOA<ProverInputSystem>>;
-pub type BatchProverInputBootloader =
-    BasicBootloader<BatchProverInputSystem, ZkTransactionFlowOnlyEOA<BatchProverInputSystem>>;
+pub type BatchProverInputBootloader<O = oracle_provider::ReadWitnessSource> =
+    BasicBootloader<BatchProverInputSystem<O>, ZkTransactionFlowOnlyEOA<BatchProverInputSystem<O>>>;

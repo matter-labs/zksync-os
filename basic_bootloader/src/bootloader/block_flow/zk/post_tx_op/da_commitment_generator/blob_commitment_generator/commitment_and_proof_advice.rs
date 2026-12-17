@@ -98,6 +98,11 @@ impl<'a, O: zk_ee::oracle::IOOracle> BlobCommitmentAndProofAdvisor
     }
 
     fn get_blob_commitment_and_proof_advice(&mut self, data: &[u8]) -> KZGCommitmentAndProof {
+        #[cfg(all(not(target_arch = "riscv64"), target_pointer_width = "64"))]
+        if let Some((commitment, proof)) = self.oracle.record_blob(data) {
+            return KZGCommitmentAndProof { commitment, proof };
+        }
+
         self.oracle
             .query_serializable(
                 BLOB_COMMITMENT_AND_PROOF_QUERY_ID,

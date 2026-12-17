@@ -53,6 +53,22 @@ pub trait IOOracle: 'static + Sized {
         None
     }
 
+    /// Run ordinary native recovery while an RV64 advice recorder prepares its packet.
+    #[cfg(all(not(target_arch = "riscv64"), target_pointer_width = "64"))]
+    fn record_recovery<R>(
+        &mut self,
+        _request: [u64; 13],
+        recover: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        recover(self)
+    }
+
+    /// Supply native blob advice while recording the corresponding guest frames.
+    #[cfg(all(not(target_arch = "riscv64"), target_pointer_width = "64"))]
+    fn record_blob(&mut self, _data: &[u8]) -> Option<([u8; 48], [u8; 48])> {
+        None
+    }
+
     /// Iterator type that oracle returns for raw usize values
     type RawIterator<'a>: ExactSizeIterator<Item = usize>;
 

@@ -16,6 +16,8 @@ pub mod convert_alloy;
 mod interface_impl;
 pub mod query_processors;
 pub mod result_keeper;
+#[cfg(feature = "rv64-advice")]
+pub mod rv64_advice;
 pub mod test_impl;
 mod tracing_impl;
 mod validator_impl;
@@ -410,28 +412,28 @@ fn chain_config_response_len_in_u32_words() -> usize {
     1 + ChainConfig::USIZE_LEN * 2
 }
 
-/// Execute a whole batch and return canonical batch prover input and pubdata.
-///
-/// The caller provides:
-/// - the batch pre-state as `initial_proof_data`
-/// - the mutable batch state before block 1
-/// - per-block metadata and transaction sources
-///
-/// The runner derives later `ProofData` values internally and mutates the batch
-/// state between blocks using the observed `BlockOutput`, so the next block sees
-/// the correct pre-state.
-pub fn generate_batch_proof_input<BS: BatchState, TS: TxSource>(
+struct BatchSource<BS> {
+    index: batch::BatchIndex,
+    state: batch::BatchStateHandle<BS>,
+    proof_data: batch::SharedProofData,
+}
+
+impl<BS: BatchState> BatchSource<BS> {
+    fn advance(&self, block: &BlockOutput, proof_data: Option<ProofData<StorageCommitment>>) {
+        self.state.apply_block_output(block);
+        self.proof_data
+            .set(proof_data.expect("batch prover input must expose next proof data"));
+        self.index.advance();
+    }
+}
+
+fn prepare_batch_oracle<BS: BatchState, TS: TxSource>(
     initial_proof_data: ProofData<StorageCommitment>,
     batch_state: BS,
     blocks: Vec<BatchBlockInput<TS>>,
     da_commitment_scheme: DACommitmentScheme,
     chain_config: ChainConfig,
-) -> Result<BatchRunOutput, ForwardSubsystemError> {
-    assert!(
-        !blocks.is_empty(),
-        "batch prover input requires at least one block",
-    );
-
+) -> (ZkEENonDeterminismSource, BatchSource<BS>) {
     let batch_len = blocks.len();
     let batch_index = batch::BatchIndex::new(batch_len);
 
@@ -473,6 +475,47 @@ pub fn generate_batch_proof_input<BS: BatchState, TS: TxSource>(
     );
     oracle.add_external_processor(callable_oracles::field_hints::NativeFieldOpsQuery);
 
+    (
+        oracle,
+        BatchSource {
+            index: batch_index,
+            state: batch_state,
+            proof_data,
+        },
+    )
+}
+
+/// Execute a whole batch and return canonical batch prover input and pubdata.
+///
+/// The caller provides:
+/// - the batch pre-state as `initial_proof_data`
+/// - the mutable batch state before block 1
+/// - per-block metadata and transaction sources
+///
+/// The runner derives later `ProofData` values internally and mutates the batch
+/// state between blocks using the observed `BlockOutput`, so the next block sees
+/// the correct pre-state.
+pub fn generate_batch_proof_input<BS: BatchState, TS: TxSource>(
+    initial_proof_data: ProofData<StorageCommitment>,
+    batch_state: BS,
+    blocks: Vec<BatchBlockInput<TS>>,
+    da_commitment_scheme: DACommitmentScheme,
+    chain_config: ChainConfig,
+) -> Result<BatchRunOutput, ForwardSubsystemError> {
+    assert!(
+        !blocks.is_empty(),
+        "batch prover input requires at least one block",
+    );
+
+    let batch_len = blocks.len();
+    let (oracle, source) = prepare_batch_oracle(
+        initial_proof_data,
+        batch_state,
+        blocks,
+        da_commitment_scheme,
+        chain_config,
+    );
+
     // Keep a single witness stream across all block re-entries so the final
     // prover input matches the guest-side multiblock flow.
     let mut oracle = ReadWitnessSource::new(oracle);
@@ -509,12 +552,7 @@ pub fn generate_batch_proof_input<BS: BatchState, TS: TxSource>(
         if block_idx + 1 != batch_len {
             // Make the current block's writes and newly published preimages
             // visible to the next block in the batch.
-            batch_state.apply_block_output(&block_output);
-            let next_proof_data = batch_data
-                .current_proof_data()
-                .expect("batch prover input must expose next proof data");
-            proof_data.set(next_proof_data);
-            batch_index.advance();
+            source.advance(&block_output, batch_data.current_proof_data());
         }
 
         block_outputs.push(block_output);
